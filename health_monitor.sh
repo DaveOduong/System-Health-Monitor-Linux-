@@ -14,9 +14,9 @@
 #
 # Quick start:
 #   chmod +x health_monitor.sh
+#   ./health_monitor.sh                   launches live dashboard (2s refresh)
 #   ./health_monitor.sh --once            one check
-#   ./health_monitor.sh                   interactive menu
-#   ./health_monitor.sh -i 2              refresh every 2 seconds (Ctrl+C stops)
+#   ./health_monitor.sh -i 5              refresh every 5 seconds
 #   ./health_monitor.sh -t CPU_WARN=50    change a threshold for this run
 #   ./health_monitor.sh --help
 # =============================================================================
@@ -47,7 +47,7 @@ CONFIG_EXPLICIT=0
 # -----------------------------------------------------------------------------
 # 2. GLOBAL STATE
 # -----------------------------------------------------------------------------
-MODE=""                 # once | loop | menu
+MODE=""                 # once | loop
 INTERVAL=""
 COUNT=""
 CLI_SETTINGS=()
@@ -97,13 +97,13 @@ System Health Monitor $VERSION (Linux)
 Usage: $(basename "$0") [options]
 
   -o, --once            Run one check and exit
-  -i, --interval SEC    Refresh the dashboard every SEC seconds (minimum 2)
+  -i, --interval SEC    Refresh the dashboard every SEC seconds (default 2)
   -n, --count N         Stop after N refreshes (use with --interval)
   -c, --config FILE     Optional KEY=VALUE settings file
   -t, --set KEY=VALUE   Override one setting, e.g. -t CPU_WARN=50 (repeatable)
   -h, --help            Show this help
 
-With no options in a terminal, an interactive menu is shown.
+Running with no options launches the live dashboard instantly.
 Exit codes: 0 HEALTHY, 1 WARNING, 2 CRITICAL, 3 error.
 EOF
 }
@@ -269,25 +269,45 @@ check_network() {
 }
 
 collect_top_processes() {
-    # Aggregate by command name, sort by total RSS
-    TOP_PROC_TABLE=$(ps -eo comm=,rss=,pmem= | awk '
+    # Get RAM and Instances from ps
+    local ps_out
+    ps_out=$(ps -eo comm=,rss=,pmem= | awk '
         {
             pmem=$NF
             rss=$(NF-1)
             name=""
             for (i=1; i<NF-1; i++) name=name (i>1?" ":"") $i
-            
+            gsub(/ /, "_", name)
             sum_rss[name]+=rss;
             sum_pmem[name]+=pmem;
             count[name]++;
         }
         END {
             for (n in sum_rss) {
-                printf "%s|%d|%.1f|%.2f\n", n, count[n], sum_rss[n]/1024, sum_pmem[n]
+                printf "%s|%d|%.0f|%.2f\n", n, count[n], sum_rss[n]/1024, sum_pmem[n]
             }
-        }' | sort -t'|' -k3 -nr | head -n 5 | awk -F'|' '{
-            printf " %-22s %9s %14s %9s\n", substr($1,1,22), $2, $3, $4"%"
         }')
+    
+    # Get CPU from PROC_CPU
+    local cpu_agg
+    cpu_agg=$(echo "$PROC_CPU" | awk '{
+        name = $3
+        sum_cpu[name]+=$2
+    }
+    END {
+        for (n in sum_cpu) printf "%s|%.1f\n", n, sum_cpu[n]
+    }')
+    
+    # Combine and format exactly like Windows
+    TOP_PROC_TABLE=$(awk -F'|' '
+        NR==FNR { cpu[$1] = $2; next }
+        {
+            c = ($1 in cpu) ? cpu[$1] : 0
+            printf "%s|%d|%.1f|%.0f|%.2f\n", $1, $2, c, $3, $4
+        }
+    ' <(echo "$cpu_agg") <(echo "$ps_out") | sort -t'|' -k4 -nr | head -n 5 | awk -F'|' '{
+        printf " %-22s %9s %8s %8s %9s\n", substr($1,1,22), $2, $3, $4, $5"%"
+    }')
 }
 
 find_abnormal_processes() {
@@ -522,9 +542,10 @@ display_report() {
     echo -e " ${CYAN}${bar}${RESET}\033[K"
     echo -e " ${BOLD}${CYAN}HIGH MEMORY PROCESSES${RESET}\033[K"
     echo -e " ${CYAN}${bar}${RESET}\033[K"
-    row "Processes" "$PROC_COUNT running | Abnormal: ${#ABNORMAL[@]}"
+    row "Processes" "$PROC_COUNT running | Abnormal apps: ${#ABNORMAL[@]}"
     
-    echo -e " ${BOLD}${YELLOW}PROCESS                INSTANCES         RAM (MB)    PERCENT${RESET}\033[K"
+    # Matches Windows headers exactly
+    echo -e " ${BOLD}${YELLOW}PROCESS                INSTANCES    CPU %    RAM    PERCENT${RESET}\033[K"
     echo -e " ${GRAY}----------------------------------------------------------------${RESET}\033[K"
     echo -e "$TOP_PROC_TABLE\033[K"
     
@@ -564,7 +585,7 @@ run_loop() {
     REFRESH_COUNT=0
     trap 'STOP=1' INT
     
-    # Enter Alt Screen and hide cursor
+    # Enter Alt Screen and hide cursor (Flicker-free)
     printf '\033[?1049h\033[?25l' 
     
     while (( STOP == 0 )); do
@@ -582,29 +603,6 @@ run_loop() {
     # Restore cursor and exit Alt Screen
     printf '\033[?25h\033[?1049l' 
     echo "Monitoring stopped after $n check(s)."
-}
-
-show_menu() {
-    local choice iv
-    while true; do
-        echo
-        echo "${BOLD}System Health Monitor $VERSION${RESET}"
-        echo "  1) Check system once"
-        echo "  2) Open live dashboard"
-        echo "  3) Quit"
-        read -r -p "Choose [1-3]: " choice || break
-        case $choice in
-            1) INTERVAL="" ; run_check ;;
-            2) read -r -p "Refresh interval in seconds [2]: " iv
-               iv=${iv:-2}
-               if [[ $iv =~ ^[0-9]+$ ]] && (( iv >= 2 )); then 
-                   INTERVAL=$iv
-                   run_loop "$iv" 0
-               else echo "Please enter a whole number of 2 or more." ; fi ;;
-            3|q|Q) break ;;
-            *) echo "Invalid choice - enter 1, 2, or 3." ;;
-        esac
-    done
 }
 
 # -----------------------------------------------------------------------------
@@ -638,8 +636,15 @@ parse_args() {
         fi
         [[ -n $INTERVAL ]] || { log_error "--count needs --interval"; exit 3; }
     fi
+    
+    # DEFAULT BEHAVIOR: Direct to live dashboard exactly like Windows
     if [[ -z $MODE ]]; then
-        if [[ -t 0 && -t 1 ]]; then MODE="menu"; else MODE="once"; fi
+        if [[ -t 0 && -t 1 ]]; then 
+            MODE="loop"
+            INTERVAL=2  # Default refresh rate
+        else 
+            MODE="once" # If run in background/cron, just run once
+        fi
     fi
 }
 
@@ -662,7 +667,6 @@ main() {
     case $MODE in
         once) run_check;                       exit "$LAST_STATUS" ;;
         loop) run_loop "$INTERVAL" "${COUNT:-0}"; exit "$LAST_STATUS" ;;
-        menu) show_menu;                       exit 0 ;;
     esac
 }
 
