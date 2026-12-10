@@ -1,7 +1,7 @@
 # System Health Monitor (Linux)
 
 A Bash-based, read-only system monitoring tool that displays a live dashboard of system performance and health.
-<img width="366" height="3568" alt="image" src="https://github.com/user-attachments/assets/972a7798-2608-4174-8694-925d1f242d11" />
+<img width="766" height="568" alt="image" src="https://github.com/user-attachments/assets/972a7798-2608-4174-8694-925d1f242d11" />
 
 ### Features
 - CPU, RAM, swap and disk usage monitoring.
