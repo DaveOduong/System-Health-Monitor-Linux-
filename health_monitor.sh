@@ -1,34 +1,18 @@
 #!/usr/bin/env bash
 # =============================================================================
-# health_monitor.sh - System Health Monitor (Linux)
+#  health_monitor.sh — System Health Monitor for Linux
 # =============================================================================
-# Collects system information, resource usage, top processes, abnormal
-# processes, drivers, services and network status, compares them with
-# thresholds, and displays a live terminal dashboard.
+#  Read-only.  No root required.  No files written.  Requires a UTF-8 locale
+#  for box-drawing glyphs (falls back to ASCII otherwise).
 #
-# Read-only: it never changes anything on the system and needs no root.
-# No report or log files are created.
-#
-# Exit codes:  0 = HEALTHY   1 = WARNING   2 = CRITICAL   3 = script/usage error
-# Requires:    Bash 4.0+, Linux (/proc), standard tools (ps, free, df, awk, ...)
-#
-# Quick start:
-#   chmod +x health_monitor.sh
-#   ./health_monitor.sh --once            one check
-#   ./health_monitor.sh                   interactive menu
-#   ./health_monitor.sh -i 2              refresh every 2 seconds (Ctrl+C stops)
-#   ./health_monitor.sh -t CPU_WARN=50    change a threshold for this run
-#   ./health_monitor.sh --help
-# Thresholds are set in section 1 below. An optional thresholds.conf can override them.
-# Optional:    lspci (drivers), systemctl (services), dmesg (kernel errors)
+#  Exit codes: 0 healthy · 1 warning · 2 critical · 3 usage/script error
 # =============================================================================
 
-VERSION="3.2"
+VERSION="3.4"
 SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 
-# -----------------------------------------------------------------------------
-# 1. CONFIGURATION (defaults - overridden by thresholds.conf, then by -t)
-# -----------------------------------------------------------------------------
+# ── 1. CONFIGURATION ─────────────────────────────────────────────────────────
+
 CPU_WARN=75;   CPU_CRIT=90
 RAM_WARN=85;   RAM_CRIT=95
 SWAP_WARN=25;  SWAP_CRIT=60
@@ -41,68 +25,126 @@ RUNAWAY_MIN_CPU=20
 PING_TARGET="8.8.8.8"
 DNS_TEST_HOST="example.com"
 
-SAMPLE_SECS=1                                   # CPU/process sampling window
+SAMPLE_SECS=1
 REFRESH_SECS=2
-CONFIG_FILE="$SCRIPT_DIR/thresholds.conf"   # optional; ignored if missing
+CONFIG_FILE="$SCRIPT_DIR/thresholds.conf"
 CONFIG_EXPLICIT=0
 
-# -----------------------------------------------------------------------------
-# 2. GLOBAL STATE
-# -----------------------------------------------------------------------------
+# ── 2. RUNTIME STATE ─────────────────────────────────────────────────────────
+
 MODE="loop"
-CLI_SETTINGS=()         # optional values from -t KEY=VALUE
-ISSUES=()               # warnings found during the current check
-OVERALL=0               # 0 HEALTHY, 1 WARNING, 2 CRITICAL
+CLI_SETTINGS=()
+ISSUES=()
+OVERALL=0
 LAST_STATUS=0
 STOP=0
-declare -A PREV_D=()    # PIDs seen in D state on the previous check
-declare -A STREAK=()    # PID -> consecutive checks with high CPU
+CLEAR_SCREEN=1
+RENDER_W=80
+declare -A PREV_D=()
+declare -A STREAK=()
 
-# -----------------------------------------------------------------------------
-# 3. SMALL HELPERS
-# -----------------------------------------------------------------------------
-log_error()      { echo "Error: $*" >&2; }
+# ── 3. SMALL HELPERS ─────────────────────────────────────────────────────────
+
+log_error()      { printf 'Error: %s\n' "$*" >&2; }
 command_exists() { command -v "$1" >/dev/null 2>&1; }
 is_number()      { [[ $1 =~ ^[0-9]+([.][0-9]+)?$ ]]; }
 float_ge()       { awk -v a="$1" -v b="$2" 'BEGIN { exit !(a >= b) }'; }
 
-join_by() {   # join_by SEPARATOR item1 item2 ...
-    local sep=$1 out="" item
-    shift
+join_by() {
+    local sep=$1 out="" item; shift
     for item in "$@"; do out+="${out:+$sep}$item"; done
     printf '%s' "$out"
 }
 
-run_with_timeout() {   # run_with_timeout SECONDS command args...
-    local secs=$1
-    shift
-    if command_exists timeout; then timeout "$secs" "$@"; else "$@"; fi
+# Visible length of a string (ANSI escape sequences ignored).
+vis_len() {
+    local s
+    s=$(printf '%s' "$1" | sed 's/\x1b\[[0-9;]*[mK]//g')
+    printf '%s' "${#s}"
 }
+
+# ── 4. TERMINAL & STYLING ────────────────────────────────────────────────────
 
 setup_colors() {
     if [[ -t 1 && -z ${NO_COLOR:-} ]]; then
         RED=$'\e[31m'; YELLOW=$'\e[33m'; GREEN=$'\e[32m'
-        BOLD=$'\e[1m'; RESET=$'\e[0m'
+        DIM=$'\e[2m';  BOLD=$'\e[1m';   RESET=$'\e[0m'
     else
-        RED=""; YELLOW=""; GREEN=""; BOLD=""; RESET=""
+        RED=""; YELLOW=""; GREEN=""; DIM=""; BOLD=""; RESET=""
     fi
 }
+
+setup_charset() {
+    local loc="${LC_ALL:-${LC_CTYPE:-${LANG:-}}}"
+    if [[ $loc == *[Uu][Tt][Ff]-8* || $loc == *[Uu][Tt][Ff]8* ]]; then
+        BOX_TL="╭"; BOX_TR="╮"; BOX_BL="╰"; BOX_BR="╯"
+        BOX_H="─";  BOX_V="│"; DOT="●"; DOT_EMPTY="○"
+    else
+        BOX_TL="+"; BOX_TR="+"; BOX_BL="+"; BOX_BR="+"
+        BOX_H="-";  BOX_V="|"; DOT="*"; DOT_EMPTY="."
+    fi
+}
+
+term_width() {
+    local w=${COLUMNS:-}
+    [[ $w =~ ^[0-9]+$ ]] || w=$(tput cols 2>/dev/null)
+    [[ $w =~ ^[0-9]+$ ]] || w=80
+    (( w < 60 )) && w=60
+    (( w > 100 )) && w=100
+    printf '%s' "$w"
+}
+
+# ── Section rule:  "  BOLD TITLE  ─────...────"
+section() {
+    local title=$1 pad bar
+    pad=$(( RENDER_W - 4 - ${#title} ))
+    (( pad < 4 )) && pad=4
+    printf -v bar '%*s' "$pad" ''
+    bar=${bar// /$BOX_H}
+    printf '  %s%s%s  %s%s%s\n' "$BOLD" "$title" "$RESET" "$DIM" "$bar" "$RESET"
+}
+
+status_tag() {
+    local padded
+    case $1 in
+        ok)   padded=$(printf '%-6s' '[OK]');   printf '%s%s%s' "$GREEN"  "$padded" "$RESET" ;;
+        warn) padded=$(printf '%-6s' '[WARN]'); printf '%s%s%s' "$YELLOW" "$padded" "$RESET" ;;
+        crit) padded=$(printf '%-6s' '[CRIT]'); printf '%s%s%s' "$RED"    "$padded" "$RESET" ;;
+        na)   padded=$(printf '%-6s' '[N/A]');  printf '%s' "$padded" ;;
+        *)    printf '%-6s' '' ;;
+    esac
+}
+
+status_dot() {
+    case $1 in
+        0) printf '%s%s%s' "$GREEN"  "$DOT" "$RESET" ;;
+        1) printf '%s%s%s' "$YELLOW" "$DOT" "$RESET" ;;
+        2) printf '%s%s%s' "$RED"    "$DOT" "$RESET" ;;
+        *) printf '%s'      "$DOT_EMPTY" ;;
+    esac
+}
+
+# ── 5. USAGE & SETTINGS ──────────────────────────────────────────────────────
 
 usage() {
     cat <<EOF
 System Health Monitor $VERSION (Linux)
 
-Usage: $(basename "$0") [--help] [-c FILE] [-t KEY=VALUE]
+Usage: $(basename "$0") [OPTIONS]
 
-Starts the live dashboard immediately and refreshes every 2 seconds.
-Press Q to quit.
+  (no options)          live dashboard, refresh every ${REFRESH_SECS}s
+  --once                run a single check, print it and exit
+  -i, --interval SEC    live dashboard refresh interval (integer seconds)
+  -c, --config FILE     threshold configuration file
+  -t, --set KEY=VALUE   override one threshold for this run (repeatable)
+  -h, --help            show this help
+
+Exit codes: 0 healthy, 1 warning, 2 critical, 3 usage/script error.
+In the live dashboard press Q to quit.
 EOF
 }
 
-# -----------------------------------------------------------------------------
-# 4. SETTINGS: config file, command-line overrides, validation
-# -----------------------------------------------------------------------------
-apply_setting() {   # apply_setting KEY VALUE   (returns 1 if rejected)
+apply_setting() {
     local key=$1 value=$2
     case $key in
         CPU_WARN|CPU_CRIT|RAM_WARN|RAM_CRIT|SWAP_WARN|SWAP_CRIT|DISK_WARN|DISK_CRIT|\
@@ -119,10 +161,11 @@ apply_setting() {   # apply_setting KEY VALUE   (returns 1 if rejected)
     esac
 }
 
-load_config() {   # load_config FILE  - parsed line by line, never sourced
+load_config() {
     local file=$1 key value
     if [[ ! -r $file ]]; then
-        (( CONFIG_EXPLICIT )) && echo "Note: config file not found ($file) - using built-in defaults." >&2
+        (( CONFIG_EXPLICIT )) && \
+            echo "Note: config file not found ($file) — using built-in defaults." >&2
         return 0
     fi
     while IFS='=' read -r key value; do
@@ -136,7 +179,8 @@ load_config() {   # load_config FILE  - parsed line by line, never sourced
 
 validate_thresholds() {
     local metric warn crit key value
-    for key in CPU_WARN CPU_CRIT RAM_WARN RAM_CRIT SWAP_WARN SWAP_CRIT DISK_WARN DISK_CRIT CPU_HOG MEM_HOG RUNAWAY_MIN_CPU; do
+    for key in CPU_WARN CPU_CRIT RAM_WARN RAM_CRIT SWAP_WARN SWAP_CRIT DISK_WARN DISK_CRIT \
+               CPU_HOG MEM_HOG RUNAWAY_MIN_CPU; do
         value=${!key}
         if ! is_number "$value" || ! float_ge "$value" 0 || ! float_ge 100 "$value"; then
             log_error "$key must be between 0 and 100 (got '$value')"
@@ -146,20 +190,25 @@ validate_thresholds() {
     for metric in CPU RAM SWAP DISK LOAD; do
         warn="${metric}_WARN"; crit="${metric}_CRIT"
         if ! float_ge "${!crit}" "${!warn}"; then
-            log_error "${metric}_WARN (${!warn}) must not be higher than ${metric}_CRIT (${!crit})"
+            log_error "${metric}_WARN (${!warn}) must not exceed ${metric}_CRIT (${!crit})"
             exit 3
         fi
     done
-    if ! is_number "$LOAD_WARN" || ! is_number "$LOAD_CRIT" || ! float_ge "$LOAD_WARN" 0 || ! float_ge "$LOAD_CRIT" 0; then
+    if ! is_number "$LOAD_WARN" || ! is_number "$LOAD_CRIT" || \
+       ! float_ge "$LOAD_WARN" 0 || ! float_ge "$LOAD_CRIT" 0; then
         log_error "LOAD_WARN and LOAD_CRIT must be non-negative numbers"
         exit 3
     fi
-    if (( MAX_PROCS < 1 )); then log_error "MAX_PROCS must be at least 1"; exit 3; fi
+    if (( MAX_PROCS < 1 )); then
+        log_error "MAX_PROCS must be at least 1"; exit 3
+    fi
+    if ! [[ $REFRESH_SECS =~ ^[0-9]+$ ]] || (( REFRESH_SECS < 1 )); then
+        log_error "refresh interval must be a positive integer"; exit 3
+    fi
 }
 
-# -----------------------------------------------------------------------------
-# 5. DATA COLLECTION - each function fills global variables
-# -----------------------------------------------------------------------------
+# ── 6. DATA COLLECTION ───────────────────────────────────────────────────────
+
 init_system() {
     CORES=$(nproc 2>/dev/null || grep -c '^processor' /proc/cpuinfo)
     [[ $CORES =~ ^[0-9]+$ && $CORES -gt 0 ]] || CORES=1
@@ -175,10 +224,8 @@ get_system_info() {
     UPTIME_TEXT=$(awk '{ s=int($1); printf "%dd %dh %dm", s/86400, (s%86400)/3600, (s%3600)/60 }' /proc/uptime)
 }
 
-# Total and idle CPU ticks from /proc/stat (user nice system idle iowait irq softirq steal)
 cpu_ticks() { awk '/^cpu / { t=0; for (i=2; i<=9; i++) t+=$i; print t, $5+$6 }' /proc/stat; }
 
-# "pid cpu_ticks name" for every process, read straight from /proc (fast, no ps)
 proc_ticks() {
     cat /proc/[0-9]*/stat 2>/dev/null | awk '{
         name=$0; sub(/^[^(]*\(/, "", name); sub(/\)[^)]*$/, "", name); gsub(/ /, "_", name)
@@ -187,22 +234,18 @@ proc_ticks() {
     }'
 }
 
-# One short sampling window gives total CPU usage AND per-process CPU usage.
 sample_cpu_and_processes() {
     local total1 idle1 total2 idle2 snap1 snap2 elapsed
-    read -r total1 idle1 < <(cpu_ticks)
-    snap1=$(proc_ticks)
+    read -r total1 idle1 < <(cpu_ticks); snap1=$(proc_ticks)
     sleep "$SAMPLE_SECS"
-    read -r total2 idle2 < <(cpu_ticks)
-    snap2=$(proc_ticks)
+    read -r total2 idle2 < <(cpu_ticks); snap2=$(proc_ticks)
 
     CPU_PCT=$(awk -v t1="$total1" -v t2="$total2" -v i1="$idle1" -v i2="$idle2" \
-        'BEGIN { dt=t2-t1; di=i2-i1; if (dt > 0) printf "%.1f", 100*(dt-di)/dt; else printf "0.0" }')
+        'BEGIN { dt=t2-t1; di=i2-i1; printf "%.1f", (dt>0) ? 100*(dt-di)/dt : 0 }')
 
     elapsed=$(awk -v dt="$((total2 - total1))" -v c="$CORES" -v tck="$CLK_TCK" \
         'BEGIN { e = dt/(c*tck); if (e <= 0) e = 1; print e }')
 
-    # "pid cpu% name" sorted by CPU (cpu% is relative to ONE core, like top)
     PROC_CPU=$(awk -v tck="$CLK_TCK" -v el="$elapsed" '
         FILENAME == ARGV[1] { before[$1] = $2; next }
         ($1 in before) { d = $2 - before[$1]; if (d < 0) d = 0
@@ -220,8 +263,8 @@ get_load() {
 get_memory() {
     read -r MEM_TOTAL MEM_AVAIL < <(free -m | awk '/^Mem:/ { print $2, $7 }')
     [[ -n ${MEM_AVAIL:-} ]] || MEM_AVAIL=$(awk '/^MemAvailable:/ { print int($2/1024) }' /proc/meminfo)
-    MEM_USED=$((MEM_TOTAL - MEM_AVAIL))
-    MEM_PCT=$(awk -v u="$MEM_USED" -v t="$MEM_TOTAL" 'BEGIN { printf "%.1f", (t > 0) ? 100*u/t : 0 }')
+    MEM_USED=$(( MEM_TOTAL - MEM_AVAIL ))
+    MEM_PCT=$(awk -v u="$MEM_USED" -v t="$MEM_TOTAL" 'BEGIN { printf "%.1f", (t>0) ? 100*u/t : 0 }')
 
     read -r SWAP_TOTAL SWAP_USED < <(free -m | awk '/^Swap:/ { print $2, $3 }')
     if [[ ${SWAP_TOTAL:-0} -gt 0 ]]; then
@@ -232,9 +275,9 @@ get_memory() {
 }
 
 get_disk() {
-    DISK_PCT=$(df -P / | awk 'NR==2 { gsub("%", "", $5); print $5 }')
+    DISK_PCT=$(df -P /  | awk 'NR==2 { gsub("%","",$5); print $5 }')
     read -r DISK_USED DISK_SIZE DISK_AVAIL < <(df -hP / | awk 'NR==2 { print $3, $2, $4 }')
-    INODE_PCT=$(df -Pi / | awk 'NR==2 { gsub("%", "", $5); print $5 }')
+    INODE_PCT=$(df -Pi / | awk 'NR==2 { gsub("%","",$5); print $5 }')
 }
 
 get_battery() {
@@ -243,11 +286,9 @@ get_battery() {
     for d in /sys/class/power_supply/*; do
         [[ -d $d ]] || continue
         [[ $(cat "$d/type" 2>/dev/null) == "Battery" ]] || continue
-        cap=$(cat "$d/capacity" 2>/dev/null)
-        [[ $cap =~ ^[0-9]+$ ]] || cap="N/A"
+        cap=$(cat "$d/capacity" 2>/dev/null); [[ $cap =~ ^[0-9]+$ ]] || cap="N/A"
         status=$(cat "$d/status" 2>/dev/null)
         BATTERY="${cap}% (${status:-status unavailable})"
-
         return 0
     done
 }
@@ -271,7 +312,6 @@ check_network() {
         getent hosts "$DNS_TEST_HOST" >/dev/null 2>&1 && DNS_STATUS="OK" || DNS_STATUS="FAILED"
     fi
 
-    # NetworkManager provides the connection name and device state when available.
     if command_exists nmcli; then
         while IFS=: read -r iface type state connection; do
             [[ $type == wifi ]] || continue
@@ -285,12 +325,10 @@ check_network() {
         done < <(nmcli -t -f DEVICE,TYPE,STATE,CONNECTION device status 2>/dev/null)
     fi
 
-    # Fall back to kernel wireless interfaces; this works without NetworkManager.
     if (( ! wifi_found )); then
         for f in /sys/class/net/*; do
             [[ -d $f/wireless || -e $f/phy80211 ]] || continue
             iface=${f##*/}; wifi_found=1
-            connection=""
             if command_exists iw; then
                 result=$(iw dev "$iface" link 2>/dev/null)
                 if grep -q '^Connected to ' <<< "$result"; then
@@ -301,7 +339,7 @@ check_network() {
                     WIFI_STATUS="Wi-Fi adapter: $iface (not connected)"
                 fi
             else
-                WIFI_STATUS="Wi-Fi adapter detected: $iface (install/use iw or NetworkManager for connection details)"
+                WIFI_STATUS="Wi-Fi adapter detected: $iface (install iw or NetworkManager for details)"
             fi
             break
         done
@@ -309,25 +347,22 @@ check_network() {
 }
 
 collect_top_ram() {
-    # Group by command name and retain groups using at least 5% of physical RAM.
     TOP_RAM_TEXT=$(ps -eo pmem=,rss=,comm= 2>/dev/null | awk '
         { pct[$3]+=$1; rss[$3]+=$2 }
         END { for (n in pct) if (pct[n] >= 5) printf "%.1f|%s|%.0f\n", pct[n], n, rss[n]/1024 }
     ' | sort -t'|' -k1,1nr | head -n 5 | awk -F'|' '
-        { printf "  %-20s %5.1f%% RAM (%s MB)\n", $2, $1, $3 }
+        { printf "%-22s %5.1f%% RAM (%s MB)\n", $2, $1, $3 }
     ')
-    [[ -n $TOP_RAM_TEXT ]] || TOP_RAM_TEXT="  No process groups currently use 5% or more RAM."
 }
 
 collect_top_cpu() {
-    TOP_CPU_TEXT=$(echo "$PROC_CPU" | head -n 5 | awk 'NF { printf "%s%s %s%%", (NR > 1 ? " | " : ""), $3, $2 }')
+    TOP_CPU_TEXT=$(printf '%s\n' "$PROC_CPU" | head -n 5 | awk 'NF {
+        printf "%s%s %.1f%%", (NR>1 ? "  " : ""), $3, $2
+    }')
 }
 
-# Abnormal processes: zombies, stuck (D state twice in a row), CPU/memory hogs,
-# too many processes, and possible runaways (high CPU on 3 consecutive checks).
 find_abnormal_processes() {
-    ABNORMAL=()
-    PROC_COUNT=0
+    ABNORMAL=(); PROC_COUNT=0
     local kind pid val name
     local -A cur_d=() new_streak=()
 
@@ -335,8 +370,8 @@ find_abnormal_processes() {
         case $kind in
             ZOMBIE) ABNORMAL+=("zombie process: $name (PID $pid)") ;;
             DSTATE) cur_d[$pid]=1
-                    [[ -n ${PREV_D[$pid]:-} ]] &&
-                        ABNORMAL+=("stuck in uninterruptible sleep (D state): $name (PID $pid)") ;;
+                    [[ -n ${PREV_D[$pid]:-} ]] && \
+                        ABNORMAL+=("stuck in D-state: $name (PID $pid)") ;;
             MEMHOG) ABNORMAL+=("memory hog: $name (PID $pid) uses ${val}% of RAM") ;;
             COUNT)  PROC_COUNT=$pid ;;
         esac
@@ -344,35 +379,30 @@ find_abnormal_processes() {
         st = substr($2, 1, 1); name = $4
         for (i=5; i<=NF; i++) name = name " " $i
         total++
-        if (st == "Z") print "ZOMBIE", $1, 0, name
+        if      (st == "Z") print "ZOMBIE", $1, 0, name
         else if (st == "D") print "DSTATE", $1, 0, name
         if ($3 + 0 >= memhog + 0) print "MEMHOG", $1, $3, name
     } END { print "COUNT", total + 0, 0, "-" }')
 
-    PREV_D=()
-    for pid in "${!cur_d[@]}"; do PREV_D[$pid]=1; done
+    PREV_D=(); for pid in "${!cur_d[@]}"; do PREV_D[$pid]=1; done
 
     while read -r pid val name; do
         [[ -n $pid ]] && ABNORMAL+=("CPU hog: $name (PID $pid) uses ${val}% of one core")
-    done < <(echo "$PROC_CPU" | awk -v h="$CPU_HOG" 'NF && $2 + 0 >= h + 0 { print $1, $2, $3 }')
+    done < <(printf '%s\n' "$PROC_CPU" | awk -v h="$CPU_HOG" 'NF && $2+0 >= h+0 { print $1, $2, $3 }')
 
     while read -r pid val name; do
         [[ -n $pid ]] || continue
         if float_ge "$val" "$RUNAWAY_MIN_CPU"; then
             new_streak[$pid]=$(( ${STREAK[$pid]:-0} + 1 ))
-            (( new_streak[$pid] >= 3 )) &&
-                ABNORMAL+=("possible runaway: $name (PID $pid) high CPU for ${new_streak[$pid]} checks in a row")
+            (( new_streak[$pid] >= 3 )) && \
+                ABNORMAL+=("possible runaway: $name (PID $pid) high CPU for ${new_streak[$pid]} checks")
         fi
-    done < <(echo "$PROC_CPU" | head -n 5)
-    STREAK=()
-    for pid in "${!new_streak[@]}"; do STREAK[$pid]=${new_streak[$pid]}; done
+    done < <(printf '%s\n' "$PROC_CPU" | head -n 5)
+    STREAK=(); for pid in "${!new_streak[@]}"; do STREAK[$pid]=${new_streak[$pid]}; done
 
-    if (( PROC_COUNT > MAX_PROCS )); then
-        ABNORMAL+=("too many processes: $PROC_COUNT (limit $MAX_PROCS)")
-    fi
+    (( PROC_COUNT > MAX_PROCS )) && ABNORMAL+=("too many processes: $PROC_COUNT (limit $MAX_PROCS)")
 }
 
-# Drivers: the kernel driver in use for GPU, network, audio and storage devices.
 collect_drivers() {
     DRIVER_OK=(); DRIVER_MISSING=(); DRIVER_NOTE=""
     local kind cat desc drv iface d
@@ -388,11 +418,11 @@ collect_drivers() {
                 sub(/^[^ ]+ /, "", name)
                 i = index(name, ": ")
                 cls = substr(name, 1, i - 1); desc = substr(name, i + 2)
-                if      (cls ~ /VGA|3D|Display/)               cat = "GPU"
-                else if (cls ~ /Ethernet/)                     cat = "Ethernet"
-                else if (cls ~ /Network/)                      cat = "Network"
-                else if (cls ~ /Audio/)                        cat = "Audio"
-                else if (cls ~ /Non-Volatile|SATA|RAID|SCSI/)  cat = "Storage"
+                if      (cls ~ /VGA|3D|Display/)              cat = "GPU"
+                else if (cls ~ /Ethernet/)                    cat = "Ethernet"
+                else if (cls ~ /Network/)                     cat = "Network"
+                else if (cls ~ /Audio/)                       cat = "Audio"
+                else if (cls ~ /Non-Volatile|SATA|RAID|SCSI/) cat = "Storage"
                 else return
                 if (drv == "") print "MISSING|" cat "|" desc "|"
                 else           print "OK|" cat "|" desc "|" drv
@@ -401,7 +431,7 @@ collect_drivers() {
             /Kernel driver in use:/ { sub(/.*Kernel driver in use: */, ""); drv = $0 }
             END { emit() }')
     else
-        DRIVER_NOTE="lspci not installed - showing network drivers only"
+        DRIVER_NOTE="lspci not installed — showing network drivers only"
         for d in /sys/class/net/*/device/driver; do
             [[ -e $d ]] || continue
             iface=${d#/sys/class/net/}; iface=${iface%%/*}
@@ -410,13 +440,13 @@ collect_drivers() {
     fi
 }
 
-collect_kernel_errors() {   # needs permission to read the kernel log
+collect_kernel_errors() {
     KERNEL_ERRORS="N/A"; KERNEL_ERR_LAST=""
     command_exists dmesg || return 0
     local out
     if out=$(dmesg --level=err,crit,alert,emerg 2>/dev/null); then
         KERNEL_ERRORS=$(printf '%s\n' "$out" | grep -c .)
-        KERNEL_ERR_LAST=$(printf '%s\n' "$out" | tail -n 1 | cut -c1-90)
+        KERNEL_ERR_LAST=$(printf '%s\n' "$out" | tail -n 1 | cut -c1-70)
     fi
 }
 
@@ -442,103 +472,232 @@ collect_all() {
     collect_top_ram
     collect_top_cpu
     find_abnormal_processes
+    collect_drivers
+    collect_kernel_errors
+    collect_failed_services
 }
 
-# -----------------------------------------------------------------------------
-# 6. EVALUATION - compare with thresholds, decide overall status
-# -----------------------------------------------------------------------------
-add_issue() {   # add_issue LEVEL message...   (1 = warning, 2 = critical)
-    local level=$1 label="WARNING"
-    shift
+# ── 7. EVALUATION ────────────────────────────────────────────────────────────
+
+add_issue() {
+    local level=$1 label="WARNING"; shift
     (( level >= 2 )) && label="CRITICAL"
     ISSUES+=("$label: $*")
     (( level > OVERALL )) && OVERALL=$level
 }
 
-evaluate() {   # evaluate NAME VALUE WARN CRIT UNIT  -> sets LEVEL and TAG
+# eval_metric NAME VALUE WARN CRIT UNIT  →  sets EVAL_KEY to ok|warn|crit|na
+eval_metric() {
     local name=$1 value=$2 warn=$3 crit=$4 unit=${5:-}
-    LEVEL=0; TAG="[N/A]"
+    EVAL_KEY="na"
     is_number "$value" || return 0
     if float_ge "$value" "$crit"; then
-        LEVEL=2; TAG="${RED}[CRIT]${RESET}"
+        EVAL_KEY="crit"
         add_issue 2 "$name is ${value}${unit} (critical at ${crit}${unit})"
     elif float_ge "$value" "$warn"; then
-        LEVEL=1; TAG="${YELLOW}[WARN]${RESET}"
+        EVAL_KEY="warn"
         add_issue 1 "$name is ${value}${unit} (warning at ${warn}${unit})"
     else
-        TAG="${GREEN}[OK]${RESET}"
+        EVAL_KEY="ok"
     fi
 }
 
 run_evaluation() {
     local item
-    evaluate "CPU usage"        "$CPU_PCT"       "$CPU_WARN"  "$CPU_CRIT"  "%";  CPU_TAG=$TAG
-    evaluate "Load per core"    "$LOAD_PER_CORE" "$LOAD_WARN" "$LOAD_CRIT" "";   LOAD_TAG=$TAG
-    evaluate "RAM usage"        "$MEM_PCT"       "$RAM_WARN"  "$RAM_CRIT"  "%";  RAM_TAG=$TAG
-    evaluate "Swap usage"       "$SWAP_PCT"      "$SWAP_WARN" "$SWAP_CRIT" "%";  SWAP_TAG=$TAG
-    evaluate "Disk usage (/)"   "$DISK_PCT"      "$DISK_WARN" "$DISK_CRIT" "%";  DISK_TAG=$TAG
-    evaluate "Inode usage (/)"  "$INODE_PCT"     "$DISK_WARN" "$DISK_CRIT" "%";  INODE_TAG=$TAG
+    eval_metric "CPU usage"       "$CPU_PCT"       "$CPU_WARN"  "$CPU_CRIT"  "%";  CPU_TAG=$EVAL_KEY
+    eval_metric "Load per core"   "$LOAD_PER_CORE" "$LOAD_WARN" "$LOAD_CRIT" "";   LOAD_TAG=$EVAL_KEY
+    eval_metric "RAM usage"       "$MEM_PCT"       "$RAM_WARN"  "$RAM_CRIT"  "%";  RAM_TAG=$EVAL_KEY
+    eval_metric "Swap usage"      "$SWAP_PCT"      "$SWAP_WARN" "$SWAP_CRIT" "%";  SWAP_TAG=$EVAL_KEY
+    eval_metric "Disk usage (/)"  "$DISK_PCT"      "$DISK_WARN" "$DISK_CRIT" "%";  DISK_TAG=$EVAL_KEY
+    eval_metric "Inode usage (/)" "$INODE_PCT"     "$DISK_WARN" "$DISK_CRIT" "%";  INODE_TAG=$EVAL_KEY
 
     case $NET_STATUS in
-        ONLINE)  NET_TAG="${GREEN}[OK]${RESET}" ;;
-        OFFLINE) NET_TAG="${YELLOW}[WARN]${RESET}"
+        ONLINE)  NET_TAG="ok" ;;
+        OFFLINE) NET_TAG="warn"
                  add_issue 1 "no internet connectivity (cannot reach $PING_TARGET)" ;;
-        *)       NET_TAG="[N/A]" ;;
+        *)       NET_TAG="na" ;;
     esac
     if [[ $DNS_STATUS == "FAILED" && $NET_STATUS != "OFFLINE" ]]; then
         add_issue 1 "DNS lookup failed for $DNS_TEST_HOST"
     fi
 
     for item in "${ABNORMAL[@]}";        do add_issue 1 "$item"; done
+    for item in "${DRIVER_MISSING[@]}";  do add_issue 1 "no kernel driver for $item"; done
+    for item in "${FAILED_SERVICES[@]}"; do add_issue 1 "failed service: $item"; done
+    if [[ $KERNEL_ERRORS =~ ^[0-9]+$ ]] && (( KERNEL_ERRORS > 0 )); then
+        add_issue 1 "$KERNEL_ERRORS kernel error(s) in dmesg (last: $KERNEL_ERR_LAST)"
+    fi
 }
 
-# -----------------------------------------------------------------------------
-# 7. LIVE DASHBOARD (PowerShell-style layout)
-# -----------------------------------------------------------------------------
-bar="============================================================"
-line() { printf '%-22s %s\n' "$1" "$2"; }
+# ── 8. DASHBOARD RENDERING ───────────────────────────────────────────────────
+
+render_header() {
+    local status status_color inner hr left right llen rlen gap
+    case $OVERALL in
+        0) status="HEALTHY";  status_color=$GREEN  ;;
+        1) status="WARNING";  status_color=$YELLOW ;;
+        *) status="CRITICAL"; status_color=$RED    ;;
+    esac
+    inner=$(( RENDER_W - 2 ))
+    printf -v hr '%*s' "$inner" ''; hr=${hr// /$BOX_H}
+
+    left="  ${BOLD}SYSTEM HEALTH MONITOR${RESET} ${DIM}v${VERSION}${RESET}"
+    right="${status_color}${DOT} ${status}${RESET}  "
+    llen=$(vis_len "$left"); rlen=$(vis_len "$right")
+    gap=$(( inner - llen - rlen )); (( gap < 0 )) && gap=0
+
+    printf '%s%s%s%s%s%s\n' "$DIM" "$BOX_TL" "$hr" "$BOX_TR" "$RESET" ''
+    printf '%s%s%s%s%s%*s%s%s%s%s\n' \
+        "$DIM" "$BOX_V" "$RESET" "$left" '' "$gap" '' "$right" "$DIM" "$BOX_V" "$RESET"
+    printf '%s%s%s%s%s%s\n' "$DIM" "$BOX_BL" "$hr" "$BOX_BR" "$RESET" ''
+}
+
+render_system() {
+    printf '\n'
+    printf '  %s%-9s%s %s\n'              "$DIM" "HOST"    "$RESET" "$HOST_NAME"
+    printf '  %s%-9s%s %s · Kernel %s\n'  "$DIM" "SYSTEM"  "$RESET" "$OS_NAME" "$KERNEL"
+    printf '  %s%-9s%s %s\n'              "$DIM" "UPTIME"  "$RESET" "$UPTIME_TEXT"
+    printf '  %s%-9s%s %s\n'              "$DIM" "UPDATED" "$RESET" "$NOW"
+}
+
+# Two-column metric line.  Fields: label1 value1 tag1 label2 value2 tag2
+metric2() {
+    local l1=$1 lv1=$2 lt1=$3 l2=$4 lv2=$5 lt2=$6
+    local half=$(( RENDER_W / 2 )) lseg rseg lvis pad
+    lseg=$(printf '    %-10s %7s  %s' "$l1" "$lv1" "$(status_tag "$lt1")")
+    rseg=$(printf '%-10s %7s  %s'     "$l2" "$lv2" "$(status_tag "$lt2")")
+    lvis=$(vis_len "$lseg")
+    pad=$(( half - lvis )); (( pad < 1 )) && pad=1
+    printf '%s%*s%s\n' "$lseg" "$pad" '' "$rseg"
+}
+
+render_resources() {
+    local swap_disp
+    section "RESOURCES"
+    metric2 "CPU"  "${CPU_PCT}%"  "$CPU_TAG" \
+            "LOAD" "$LOAD_PER_CORE" "$LOAD_TAG"
+    if [[ $SWAP_PCT == "N/A" ]]; then swap_disp="N/A"; else swap_disp="${SWAP_PCT}%"; fi
+    metric2 "RAM"  "${MEM_PCT}%"  "$RAM_TAG" \
+            "SWAP" "$swap_disp"   "$SWAP_TAG"
+    metric2 "DISK" "${DISK_PCT}%" "$DISK_TAG" \
+            "INODE" "${INODE_PCT}%" "$INODE_TAG"
+    printf '    %s%-10s%s %s  (load 1/5/15: %s)\n' \
+        "$DIM" "LOAD AVG" "$RESET" "$LOAD_TEXT" "$LOAD_PER_CORE"
+}
+
+render_network() {
+    local net_dot dns_dot
+    section "NETWORK"
+    printf '    %s%-10s%s %s\n' "$DIM" "WI-FI" "$RESET" "$WIFI_STATUS"
+    case $NET_STATUS in
+        ONLINE)  net_dot=$(status_dot 0) ;;
+        OFFLINE) net_dot=$(status_dot 1) ;;
+        *)       net_dot=$(status_dot -1) ;;
+    esac
+    printf '    %s%-10s%s %s %s · Latency: %s\n' \
+        "$DIM" "INTERNET" "$RESET" "$net_dot" "$NET_STATUS" "$LATENCY"
+    case $DNS_STATUS in
+        OK)     dns_dot=$(status_dot 0) ;;
+        FAILED) dns_dot=$(status_dot 1) ;;
+        *)      dns_dot=$(status_dot -1) ;;
+    esac
+    printf '    %s%-10s%s %s %s\n' "$DIM" "DNS" "$RESET" "$dns_dot" "$DNS_STATUS"
+}
+
+render_processes() {
+    section "TOP CPU PROCESSES"
+    if [[ -n $TOP_CPU_TEXT ]]; then
+        printf '    %s\n' "$TOP_CPU_TEXT"
+    else
+        printf '    %sNo process data available.%s\n' "$DIM" "$RESET"
+    fi
+    printf '\n'
+    section "HIGH MEMORY PROCESSES"
+    if [[ -n $TOP_RAM_TEXT ]]; then
+        while IFS= read -r line; do printf '    %s\n' "$line"; done <<< "$TOP_RAM_TEXT"
+    else
+        printf '    %sNo process groups currently use 5%% or more RAM.%s\n' "$DIM" "$RESET"
+    fi
+}
+
+render_hardware() {
+    local sdot smsg kdot kmsg item
+    section "SYSTEM HEALTH"
+
+    if (( ${#DRIVER_OK[@]} )); then
+        printf '    %s%-10s%s %s\n' "$DIM" "DRIVERS" "$RESET" \
+            "$(join_by ' · ' "${DRIVER_OK[@]}")"
+    fi
+    for item in "${DRIVER_MISSING[@]}"; do
+        printf '    %s%-10s%s %s no driver: %s\n' "$DIM" "MISSING" "$RESET" "$(status_dot 1)" "$item"
+    done
+    [[ -n $DRIVER_NOTE ]] && \
+        printf '    %s%-10s%s %s\n' "$DIM" "NOTE" "$RESET" "$DRIVER_NOTE"
+    if (( ! ${#DRIVER_OK[@]} && ! ${#DRIVER_MISSING[@]} && ${#DRIVER_NOTE} == 0 )); then
+        printf '    %s%-10s%s %sNo driver information available.%s\n' \
+            "$DIM" "DRIVERS" "$RESET" "$DIM" "$RESET"
+    fi
+
+    if (( ! SERVICES_OK )); then
+        sdot=$(status_dot -1); smsg="systemctl not available"
+    elif (( ${#FAILED_SERVICES[@]} )); then
+        sdot=$(status_dot 1);  smsg="$(join_by ', ' "${FAILED_SERVICES[@]}") — failed"
+    else
+        sdot=$(status_dot 0);  smsg="No failed units"
+    fi
+    printf '    %s%-10s%s %s %s\n' "$DIM" "SERVICES" "$RESET" "$sdot" "$smsg"
+
+    if [[ $KERNEL_ERRORS == "N/A" ]]; then
+        kdot=$(status_dot -1); kmsg="Not available (dmesg missing or permission denied)"
+    elif [[ $KERNEL_ERRORS == 0 ]]; then
+        kdot=$(status_dot 0);  kmsg="0 errors"
+    else
+        kdot=$(status_dot 1);  kmsg="$KERNEL_ERRORS entries (last: $KERNEL_ERR_LAST)"
+    fi
+    printf '    %s%-10s%s %s %s\n' "$DIM" "KERNEL" "$RESET" "$kdot" "$kmsg"
+
+    printf '    %s%-10s%s %s\n' "$DIM" "BATTERY" "$RESET" "$BATTERY"
+}
+
+render_alerts() {
+    local item dot
+    section "ALERTS"
+    if (( ${#ISSUES[@]} == 0 )); then
+        printf '    %s No active alerts.\n' "$(status_dot 0)"
+    else
+        for item in "${ISSUES[@]}"; do
+            case $item in
+                CRITICAL:*) dot=$(status_dot 2) ;;
+                *)          dot=$(status_dot 1) ;;
+            esac
+            printf '    %s %s\n' "$dot" "$item"
+        done
+    fi
+}
+
+render_footer() {
+    [[ -t 1 ]] || return
+    printf '\n  %sRefresh: %ss  ·  Press Q to quit%s\n' "$DIM" "$REFRESH_SECS" "$RESET"
+}
 
 render_dashboard() {
-    local status status_color item disk_line wifi_line temp_line alert_text
-    case $OVERALL in
-        0) status="HEALTHY"; status_color=$GREEN ;;
-        1) status="WARNING"; status_color=$YELLOW ;;
-        *) status="CRITICAL"; status_color=$RED ;;
-    esac
-    printf '\033[H'
-    printf '%s\n' "$bar"
-    printf '  %sSYSTEM HEALTH MONITOR %s%s\n' "$BOLD" "$VERSION" "$RESET"
-    printf '%s\n' "$bar"
-    line "SYSTEM" "$HOST_NAME | $OS_NAME | Kernel $KERNEL"
-    line "UPTIME" "$UPTIME_TEXT"
-    line "LAST UPDATED" "$NOW"
-    line "OVERALL HEALTH" "${status_color}${status}${RESET}"
-    printf '\n%s\n' "------------------------- VITALS --------------------------"
-    line "CPU" "${CPU_PCT}%  $CPU_TAG"
-    line "RAM" "${MEM_PCT}%  ($MEM_USED / $MEM_TOTAL MB)  $RAM_TAG"
-    line "PAGE FILE / SWAP" "${SWAP_PCT}% (${SWAP_USED:-0} / ${SWAP_TOTAL:-0} MB)"
-    line "BATTERY" "$BATTERY"
-    printf '\n%s\n' "-------------------- STORAGE & NETWORK --------------------"
-    line "SYSTEM DRIVE (/)" "$DISK_USED / $DISK_SIZE (${DISK_PCT}%) | Free: $DISK_AVAIL"
-    line "WI-FI" "$WIFI_STATUS"
-    line "INTERNET" "$NET_STATUS | Latency: $LATENCY"
-    line "DNS" "$DNS_STATUS"
-    printf '\n%s\n' "-------------------- HIGH MEMORY PROCESSES ----------------"
-    printf '%s\n' "$TOP_RAM_TEXT"
-    printf '\n%s\n' "------------------------- ALERTS --------------------------"
-    if (( ${#ABNORMAL[@]} == 0 && ${#ISSUES[@]} == 0 )); then
-        printf '  No active alerts.\n'
-    else
-        for item in "${ISSUES[@]}"; do printf '  %s! %s%s\n' "$YELLOW" "$item" "$RESET"; done
-    fi
-    printf '\n%s\n' "$bar"
-    printf '  Refresh: every %ss | Press Q to quit\n' "$REFRESH_SECS"
-    printf '%s\n\033[J' "$bar"
+    RENDER_W=$(term_width)
+    if [[ -t 1 ]] && (( CLEAR_SCREEN )); then printf '\033[H'; fi
+
+    render_header
+    render_system
+    render_resources
+    render_network
+    render_processes
+    render_hardware
+    render_alerts
+    render_footer
+
+    if [[ -t 1 ]] && (( CLEAR_SCREEN )); then printf '\033[J'; fi
 }
 
-# -----------------------------------------------------------------------------
-# 8. CONTINUOUS MONITORING - starts immediately; Q exits
-# -----------------------------------------------------------------------------
+# ── 9. MONITORING LOOP ───────────────────────────────────────────────────────
+
 run_check() {
     ISSUES=(); OVERALL=0
     collect_all
@@ -548,7 +707,7 @@ run_check() {
 }
 
 run_loop() {
-    local started elapsed remaining key
+    local started elapsed remaining key waited target
     STOP=0
     if [[ -t 1 ]]; then
         printf '\033[?1049h\033[?25l\033[2J\033[H'
@@ -558,12 +717,9 @@ run_loop() {
     while (( STOP == 0 )); do
         started=$SECONDS
         run_check
-        elapsed=$((SECONDS - started))
-        remaining=$((REFRESH_SECS - elapsed))
-        (( remaining < 0 )) && remaining=0
-        # Poll every 0.1 seconds so Q exits without needing Enter.
-        waited=0
-        target=$((remaining * 10))
+        elapsed=$(( SECONDS - started ))
+        remaining=$(( REFRESH_SECS - elapsed )); (( remaining < 0 )) && remaining=0
+        waited=0; target=$(( remaining * 10 ))
         while (( waited < target && STOP == 0 )); do
             if [[ -t 0 ]] && read -r -s -n 1 -t 0.1 key; then
                 [[ ${key,,} == q ]] && STOP=1
@@ -577,27 +733,38 @@ run_loop() {
     if [[ -t 1 ]]; then printf '\033[?25h\033[?1049l'; trap - EXIT INT TERM; fi
 }
 
-# -----------------------------------------------------------------------------
-# 9. STARTUP
-# -----------------------------------------------------------------------------
+# ── 10. ENTRY POINT ──────────────────────────────────────────────────────────
+
 main() {
-    if (( BASH_VERSINFO[0] < 4 )); then log_error "Bash 4.0 or newer is required"; exit 3; fi
-    [[ $(uname -s) == Linux ]] || { log_error "This script supports Linux only"; exit 3; }
+    if (( BASH_VERSINFO[0] < 4 )); then log_error "Bash 4.0 or newer required"; exit 3; fi
+    [[ $(uname -s) == Linux ]] || { log_error "Linux only"; exit 3; }
+
     setup_colors
-    local cmd arg
-    for cmd in awk ps free df date hostname uname sed; do
+    setup_charset
+
+    local cmd
+    for cmd in awk ps free df date hostname uname sed tr; do
         command_exists "$cmd" || { log_error "required command not found: $cmd"; exit 3; }
     done
-    # Optional configuration; no menu, no one-shot mode, no numbered choices.
-    for ((i=1; i<=$#; i++)); do
-        arg=${!i}
-        case $arg in
+
+    while (( $# )); do
+        case $1 in
             --help|-h) usage; exit 0 ;;
-            -c|--config) j=$((i+1)); CONFIG_FILE=${!j}; (( i++ )) ;;
-            -t|--set) j=$((i+1)); CLI_SETTINGS+=("${!j}"); (( i++ )) ;;
-            *) log_error "unknown option: $arg"; usage >&2; exit 3 ;;
+            --once)    MODE="once"; CLEAR_SCREEN=0; shift ;;
+            -i|--interval)
+                [[ $# -ge 2 ]] || { log_error "$1 needs an argument"; exit 3; }
+                [[ $2 =~ ^[0-9]+$ ]] || { log_error "interval must be a positive integer"; exit 3; }
+                REFRESH_SECS=$2; shift 2 ;;
+            -c|--config)
+                [[ $# -ge 2 ]] || { log_error "$1 needs an argument"; exit 3; }
+                CONFIG_FILE=$2; CONFIG_EXPLICIT=1; shift 2 ;;
+            -t|--set)
+                [[ $# -ge 2 ]] || { log_error "$1 needs an argument"; exit 3; }
+                CLI_SETTINGS+=("$2"); shift 2 ;;
+            *) log_error "unknown option: $1"; usage >&2; exit 3 ;;
         esac
     done
+
     load_config "$CONFIG_FILE"
     local setting
     for setting in "${CLI_SETTINGS[@]}"; do
@@ -605,8 +772,19 @@ main() {
         apply_setting "${setting%%=*}" "${setting#*=}" || exit 3
     done
     validate_thresholds
+
+    [[ -t 1 ]] || CLEAR_SCREEN=0
+    if [[ $MODE == loop ]] && ! [[ -t 1 ]]; then
+        echo "Note: output is not a terminal — running a single check." >&2
+        MODE=once
+    fi
+
     init_system
-    run_loop
+
+    case $MODE in
+        once) run_check;      exit "$OVERALL"     ;;
+        *)    run_loop;       exit "$LAST_STATUS" ;;
+    esac
 }
 
 main "$@"
