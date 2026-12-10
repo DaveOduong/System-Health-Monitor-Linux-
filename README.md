@@ -1,40 +1,47 @@
-# System Health Monitor (Linux) 2.1
+# System Health Monitor (Linux)
 
-A Bash-based monitoring tool that checks Linux system performance, detects abnormal processes, and displays system health through a live terminal dashboard.
+A Bash-based, read-only system monitoring tool that displays a live dashboard of system performance and health.
 
 ### Features
-- CPU, RAM, swap and disk usage
-- CPU temperature and battery status
-- Network and DNS connectivity checks
-- Top memory-consuming processes
-- Abnormal process detection
-- Driver and failed service checks
-- Configurable warning and critical thresholds
-- Single-check and live monitoring modes
-
-### Technologies
-- Bash 4.0+
-- Linux `/proc` and `/sys`
-- `ps`, `free`, `df`, `awk`
-- `systemctl`, `lspci`, `ping`
+- CPU, RAM, swap and disk usage monitoring.
+- System load and uptime tracking.
+- Top CPU and memory-consuming processes.
+- Network connectivity, DNS and Wi-Fi status.
+- Battery and systemd service monitoring.
+- Kernel error detection and abnormal process alerts.
+- Configurable warning and critical thresholds.
+- Live dashboard with color-coded status indicators.
 
 ### Requirements
 - Linux
-- Bash 4.0+
-- Standard Linux command-line utilities
+- Bash 4+
+- `/proc` filesystem
+- Standard Linux utilities (`awk`, `ps`, `df`, etc.).
 
-### Run
+### Usage
 ```bash
 chmod +x health_monitor.sh
 ./health_monitor.sh
 ```
 
-### Options
+**Options**
 ```bash
 ./health_monitor.sh --once
-./health_monitor.sh -i 2
-./health_monitor.sh -t CPU_WARN=50
+./health_monitor.sh --interval 5
+./health_monitor.sh --config thresholds.conf
+./health_monitor.sh --set CPU_WARN=80
 ./health_monitor.sh --help
 ```
 
-**Read-only:** Requires no root access and creates no report or log files.
+### Technical Details
+- Version: 3.5.1
+- Language: Bash
+- No root privileges required.
+- Read-only operation; does not modify system files.
+- Supports configurable monitoring thresholds.
+
+### Exit Codes
+- `0` – Healthy
+- `1` – Warning
+- `2` – Critical
+- `3` – Usage or script error
