@@ -23,7 +23,7 @@
 # Optional:    lspci (drivers), systemctl (services), dmesg (kernel errors)
 # =============================================================================
 
-VERSION="3.0"
+VERSION="3.2"
 SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 
 # -----------------------------------------------------------------------------
@@ -34,7 +34,6 @@ RAM_WARN=85;   RAM_CRIT=95
 SWAP_WARN=25;  SWAP_CRIT=60
 DISK_WARN=85;  DISK_CRIT=95
 LOAD_WARN=1.0; LOAD_CRIT=2.0
-TEMP_WARN=75;  TEMP_CRIT=90
 CPU_HOG=80
 MEM_HOG=25
 MAX_PROCS=500
@@ -107,7 +106,7 @@ apply_setting() {   # apply_setting KEY VALUE   (returns 1 if rejected)
     local key=$1 value=$2
     case $key in
         CPU_WARN|CPU_CRIT|RAM_WARN|RAM_CRIT|SWAP_WARN|SWAP_CRIT|DISK_WARN|DISK_CRIT|\
-        LOAD_WARN|LOAD_CRIT|TEMP_WARN|TEMP_CRIT|CPU_HOG|MEM_HOG|RUNAWAY_MIN_CPU)
+        LOAD_WARN|LOAD_CRIT|CPU_HOG|MEM_HOG|RUNAWAY_MIN_CPU)
             if is_number "$value"; then printf -v "$key" '%s' "$value"
             else log_error "$key must be a number (got '$value')"; return 1; fi ;;
         MAX_PROCS)
@@ -137,14 +136,14 @@ load_config() {   # load_config FILE  - parsed line by line, never sourced
 
 validate_thresholds() {
     local metric warn crit key value
-    for key in CPU_WARN CPU_CRIT RAM_WARN RAM_CRIT SWAP_WARN SWAP_CRIT DISK_WARN DISK_CRIT TEMP_WARN TEMP_CRIT CPU_HOG MEM_HOG RUNAWAY_MIN_CPU; do
+    for key in CPU_WARN CPU_CRIT RAM_WARN RAM_CRIT SWAP_WARN SWAP_CRIT DISK_WARN DISK_CRIT CPU_HOG MEM_HOG RUNAWAY_MIN_CPU; do
         value=${!key}
         if ! is_number "$value" || ! float_ge "$value" 0 || ! float_ge 100 "$value"; then
             log_error "$key must be between 0 and 100 (got '$value')"
             exit 3
         fi
     done
-    for metric in CPU RAM SWAP DISK LOAD TEMP; do
+    for metric in CPU RAM SWAP DISK LOAD; do
         warn="${metric}_WARN"; crit="${metric}_CRIT"
         if ! float_ge "${!crit}" "${!warn}"; then
             log_error "${metric}_WARN (${!warn}) must not be higher than ${metric}_CRIT (${!crit})"
@@ -238,66 +237,9 @@ get_disk() {
     INODE_PCT=$(df -Pi / | awk 'NR==2 { gsub("%", "", $5); print $5 }')
 }
 
-get_temperature() {
-    CPU_TEMP="N/A"; GPU_TEMP="N/A"; TEMP_C="N/A"
-    local f label raw val best_cpu=-1 best_gpu=-1 sensor_name zone_type
-
-    # Prefer hwmon sensors; use both the sensor label and chip name.
-    for f in /sys/class/hwmon/hwmon*/temp*_input; do
-        [[ -r $f ]] || continue
-        raw=$(<"$f")
-        [[ $raw =~ ^[0-9]+$ ]] || continue
-        val=$(awk -v n="$raw" 'BEGIN { printf "%.1f", n/1000 }')
-        label_file="${f%_input}_label"
-        label=$(cat "$label_file" 2>/dev/null)
-        sensor_name=$(cat "${f%/temp*_input}/name" 2>/dev/null)
-        case "${label,,} ${sensor_name,,}" in
-            *gpu*|*amdgpu*|*nvidia*|*nouveau*)
-                awk -v n="$val" -v old="$best_gpu" 'BEGIN { exit !(n>old) }' && best_gpu=$val ;;
-            *cpu*|*core*|*package*|*k10temp*|*coretemp*|*zenpower*|*cpu_thermal*)
-                awk -v n="$val" -v old="$best_cpu" 'BEGIN { exit !(n>old) }' && best_cpu=$val ;;
-        esac
-    done
-
-    # sensors(1) can expose useful labels on systems where hwmon names are generic.
-    if command_exists sensors; then
-        while IFS='|' read -r sensor_label sensor_value; do
-            [[ $sensor_value =~ ^[+-]?[0-9]+([.][0-9]+)?$ ]] || continue
-            val=${sensor_value#+}; val=${val#-}
-            case "${sensor_label,,}" in
-                *gpu*|*edge*|*junction*)
-                    if [[ ${sensor_label,,} == *gpu* || ${sensor_label,,} == *edge* || ${sensor_label,,} == *junction* ]]; then
-                        awk -v n="$val" -v old="$best_gpu" 'BEGIN { exit !(n>old) }' && best_gpu=$val
-                    fi ;;
-                *cpu*|*package*|*tctl*|*tdie*|*core*)
-                    awk -v n="$val" -v old="$best_cpu" 'BEGIN { exit !(n>old) }' && best_cpu=$val ;;
-            esac
-        done < <(sensors 2>/dev/null | awk '/^[^[:space:]].*:/ { label=$0; sub(/:.*/, "", label) } /\+[0-9]+([.][0-9]+)?°C/ { v=$0; sub(/^.*\+/, "+", v); sub(/°C.*/, "", v); print label "|" v }')
-    fi
-
-    [[ $best_cpu != -1 ]] && CPU_TEMP=$best_cpu
-    [[ $best_gpu != -1 ]] && GPU_TEMP=$best_gpu
-
-    # Thermal zones are a fallback only when their type identifies a CPU sensor.
-    if [[ $CPU_TEMP == N/A ]]; then
-        local z t max=-1
-        for z in /sys/class/thermal/thermal_zone*/temp; do
-            [[ -r $z ]] || continue
-            zone_type=$(cat "${z%/temp}/type" 2>/dev/null)
-            [[ ${zone_type,,} == *cpu* || ${zone_type,,} == *x86_pkg* || ${zone_type,,} == *soc* ]] || continue
-            read -r t < "$z"
-            [[ $t =~ ^[0-9]+$ ]] || continue
-            t=$(awk -v n="$t" 'BEGIN { printf "%.1f", n/1000 }')
-            awk -v n="$t" -v old="$max" 'BEGIN { exit !(n>old) }' && max=$t
-        done
-        [[ $max != -1 ]] && CPU_TEMP=$max
-    fi
-    TEMP_C=$CPU_TEMP
-}
-
 get_battery() {
-    BATTERY="No battery detected"; BATTERY_HEALTH="Unavailable"
-    local d cap status full design health
+    BATTERY="No battery detected"
+    local d cap status
     for d in /sys/class/power_supply/*; do
         [[ -d $d ]] || continue
         [[ $(cat "$d/type" 2>/dev/null) == "Battery" ]] || continue
@@ -306,17 +248,6 @@ get_battery() {
         status=$(cat "$d/status" 2>/dev/null)
         BATTERY="${cap}% (${status:-status unavailable})"
 
-        # Use matching units only: energy with energy, or charge with charge.
-        full=$(cat "$d/energy_full" 2>/dev/null)
-        design=$(cat "$d/energy_full_design" 2>/dev/null)
-        if [[ ! $full =~ ^[0-9]+$ || ! $design =~ ^[0-9]+$ ]]; then
-            full=$(cat "$d/charge_full" 2>/dev/null)
-            design=$(cat "$d/charge_full_design" 2>/dev/null)
-        fi
-        if [[ $full =~ ^[0-9]+$ && $design =~ ^[0-9]+$ ]] && (( design > 0 )); then
-            health=$(awk -v f="$full" -v d="$design" 'BEGIN { printf "%.0f", 100*f/d }')
-            BATTERY_HEALTH="${health}% of design capacity"
-        fi
         return 0
     done
 }
@@ -506,7 +437,6 @@ collect_all() {
     get_load
     get_memory
     get_disk
-    get_temperature
     get_battery
     check_network
     collect_top_ram
@@ -548,7 +478,6 @@ run_evaluation() {
     evaluate "Swap usage"       "$SWAP_PCT"      "$SWAP_WARN" "$SWAP_CRIT" "%";  SWAP_TAG=$TAG
     evaluate "Disk usage (/)"   "$DISK_PCT"      "$DISK_WARN" "$DISK_CRIT" "%";  DISK_TAG=$TAG
     evaluate "Inode usage (/)"  "$INODE_PCT"     "$DISK_WARN" "$DISK_CRIT" "%";  INODE_TAG=$TAG
-    evaluate "System temperature" "$TEMP_C"        "$TEMP_WARN" "$TEMP_CRIT" "C";  TEMP_TAG=$TAG
 
     case $NET_STATUS in
         ONLINE)  NET_TAG="${GREEN}[OK]${RESET}" ;;
@@ -588,9 +517,7 @@ render_dashboard() {
     line "CPU" "${CPU_PCT}%  $CPU_TAG"
     line "RAM" "${MEM_PCT}%  ($MEM_USED / $MEM_TOTAL MB)  $RAM_TAG"
     line "PAGE FILE / SWAP" "${SWAP_PCT}% (${SWAP_USED:-0} / ${SWAP_TOTAL:-0} MB)"
-    line "BATTERY" "$BATTERY | Health: $BATTERY_HEALTH"
-    line "CPU TEMPERATURE" "$([[ $CPU_TEMP == N/A ]] && echo Unavailable || echo "${CPU_TEMP}°C")"
-    line "GPU TEMPERATURE" "$([[ $GPU_TEMP == N/A ]] && echo Unavailable || echo "${GPU_TEMP}°C")"
+    line "BATTERY" "$BATTERY"
     printf '\n%s\n' "-------------------- STORAGE & NETWORK --------------------"
     line "SYSTEM DRIVE (/)" "$DISK_USED / $DISK_SIZE (${DISK_PCT}%) | Free: $DISK_AVAIL"
     line "WI-FI" "$WIFI_STATUS"
