@@ -9,7 +9,7 @@
 # Exit codes: 0 healthy | 1 warning | 2 critical | 3 usage/script error
 # =============================================================================
 
-VERSION="3.5"
+VERSION="3.5.1"
 SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 
 # ── 1. CONFIGURATION ─────────────────────────────────────────────────────────
@@ -210,7 +210,6 @@ cpu_ticks() {
     awk '/^cpu / {t=0; for(i=2;i<=9;i++) t+=$i; print t, $5+$6}' /proc/stat
 }
 
-# Return: PID CPU_TICKS COMMAND. /proc/PID/stat field parsing handles spaces in comm.
 proc_ticks() {
     cat /proc/[0-9]*/stat 2>/dev/null | awk '{
         pid=$1
@@ -248,7 +247,6 @@ get_load() {
     LOAD_PER_CORE=$(awk -v l="${l1:-0}" -v c="$CORES" 'BEGIN {printf "%.2f",l/c}')
 }
 
-# Read RAM/swap directly from /proc/meminfo; avoids parsing free's display format.
 get_memory() {
     read -r MEM_TOTAL_KB MEM_AVAIL_KB SWAP_TOTAL_KB SWAP_FREE_KB < <(
         awk '
@@ -281,7 +279,6 @@ get_disk() {
     inode_row=$(df -Pi / 2>/dev/null | awk 'NR==2 {gsub(/%/,"",$5); print $5}')
     INODE_PCT=${inode_row:-N/A}; DISK_PCT=${DISK_PCT:-N/A}
     DISK_USED=${DISK_USED:-N/A}; DISK_SIZE=${DISK_SIZE:-N/A}; DISK_AVAIL=${DISK_AVAIL:-N/A}
-    # Convert df's 1K blocks to a compact human-readable display.
     if [[ $DISK_USED =~ ^[0-9]+$ ]]; then
         DISK_USED_H=$(awk -v k="$DISK_USED" 'BEGIN {printf "%.1fG",k/1048576}')
         DISK_SIZE_H=$(awk -v k="$DISK_SIZE" 'BEGIN {printf "%.1fG",k/1048576}')
@@ -291,7 +288,6 @@ get_disk() {
     fi
 }
 
-# Battery charge level and charging status.
 get_battery() {
     BATTERY=''
     local d cap status name
@@ -312,7 +308,6 @@ get_wifi_details() {
     WIFI_STATUS='No Wi-Fi adapter detected'
     local iface type state connection link ssid signal f wifi_found=0
 
-    # NetworkManager is the most reliable source for adapter state/connection name.
     if command_exists nmcli; then
         while IFS=: read -r iface type state; do
             [[ $type == wifi ]] || continue
@@ -325,9 +320,10 @@ get_wifi_details() {
                 signal=$(awk '/signal:/ {print $2 " dBm"; exit}' <<< "$link")
                 WIFI_STATUS="Connected: ${ssid:-${connection:-$iface}} ($iface${signal:+, $signal})"
             elif [[ $state == connected* ]]; then
-                # Query the active profile's SSID; profile names are not always SSIDs.
                 ssid=$(nmcli -g 802-11-wireless.ssid connection show "$connection" 2>/dev/null | head -n1)
-                signal=$(nmcli -t --escape no -f IN-USE,SIGNAL device wifi list ifname "$iface" 2>/dev/null | awk -F: '$1=="yes" {print $2 "%"; exit}')
+                # FIX: nmcli marks the connected AP with '*' in IN-USE, not "yes".
+                signal=$(nmcli -t --escape no -f IN-USE,SIGNAL device wifi list ifname "$iface" 2>/dev/null \
+                         | awk -F: '$1=="*" {print $2 "%"; exit}')
                 WIFI_STATUS="Connected: ${ssid:-${connection:-$iface}} ($iface${signal:+, signal $signal})"
             else
                 WIFI_STATUS="Wi-Fi adapter: $iface (${state:-state unknown})"
@@ -336,7 +332,6 @@ get_wifi_details() {
         done < <(nmcli --terse --escape no --fields DEVICE,TYPE,STATE device status 2>/dev/null)
     fi
 
-    # Kernel interface fallback for systems without NetworkManager.
     if (( ! wifi_found )); then
         for f in /sys/class/net/*; do
             [[ -d $f/wireless || -e $f/phy80211 ]] || continue
@@ -357,7 +352,7 @@ get_wifi_details() {
 
 check_network() {
     NET_STATUS='UNKNOWN'; DNS_STATUS='N/A'; LATENCY='N/A'
-    local ping_ok=0 dns_ok=0 result latency_match
+    local ping_ok=0 dns_ok=0 result latency
     get_wifi_details
 
     if command_exists getent && getent ahosts "$DNS_TEST_HOST" >/dev/null 2>&1; then
@@ -371,14 +366,22 @@ check_network() {
         if [[ $? -eq 0 ]]; then
             ping_ok=1
             latency=$(sed -nE 's/.*time[=<]([0-9.]+)[[:space:]]*ms.*/\1/p' <<< "$result" | head -n1)
-            LATENCY="${latency:-<1} ms"
+            # FIX: preserve the "<" form when the kernel reports sub-millisecond RTT.
+            if [[ -n $latency ]]; then
+                if grep -q 'time<' <<< "$result"; then
+                    LATENCY="<${latency} ms"
+                else
+                    LATENCY="${latency} ms"
+                fi
+            else
+                LATENCY="<1 ms"
+            fi
         fi
     fi
 
     if (( ping_ok )); then
         NET_STATUS='ONLINE'
     elif (( dns_ok )); then
-        # DNS works, so don't falsely report a complete outage when ICMP is blocked.
         NET_STATUS='ONLINE (PING UNAVAILABLE)'
     elif [[ $DNS_STATUS == FAILED ]]; then
         NET_STATUS='OFFLINE'
@@ -387,7 +390,6 @@ check_network() {
 
 # ── 7. PROCESS MONITORING ────────────────────────────────────────────────────
 collect_top_ram() {
-    # Sum RSS by process command, then calculate each group's share of physical RAM.
     TOP_RAM_TEXT=$(ps -eo rss=,comm= 2>/dev/null | awk -v total="$MEM_TOTAL_KB" '
         NF>=2 {rss[$2]+=$1}
         END {if(total>0) for(n in rss) {pct=100*rss[n]/total; if(pct>=5) printf "%.2f|%s|%.0f\n",pct,n,rss[n]/1024}}
@@ -424,7 +426,6 @@ find_abnormal_processes() {
         [[ -n $pid ]] && ABNORMAL+=("CPU hog: $name (PID $pid) uses ${val}% of one core")
     done < <(printf '%s\n' "$PROC_CPU" | awk -v h="$CPU_HOG" 'NF && $2+0>=h+0 {print $1,$2,$3}')
 
-    # Check every sampled process, not just the top five, for sustained high CPU.
     while read -r pid val name; do
         [[ -n $pid ]] || continue
         if float_ge "$val" "$RUNAWAY_MIN_CPU"; then
@@ -477,6 +478,7 @@ add_issue() {
     (( level >= 2 )) && label='CRITICAL'
     ISSUES+=("$label: $*")
     (( level > OVERALL )) && OVERALL=$level
+    return 0
 }
 
 eval_metric() {
@@ -529,7 +531,8 @@ render_header() {
     llen=$(vis_len "$left"); rlen=$(vis_len "$right")
     gap=$(( inner - llen - rlen )); (( gap < 1 )) && gap=1
     printf '%s%s%s%s%s\n' "$DIM" "$BOX_TL" "$hr" "$BOX_TR" "$RESET"
-    printf '%s%s%s%s%*s%s%s%s\n' "$DIM" "$BOX_V" "$RESET" "$left" "$gap" '' "$right" "$DIM" "$BOX_V"
+    # FIX: trailing RESET after the closing │ so DIM does not leak to the next line.
+    printf '%s%s%s%s%*s%s%s%s%s\n' "$DIM" "$BOX_V" "$RESET" "$left" "$gap" '' "$right" "$DIM" "$BOX_V" "$RESET"
     printf '%s%s%s%s%s\n' "$DIM" "$BOX_BL" "$hr" "$BOX_BR" "$RESET"
 }
 
@@ -551,12 +554,15 @@ metric2() {
 }
 
 render_resources() {
-    local swap_disp
+    local swap_disp disk_disp inode_disp
     section 'RESOURCES'
     metric2 CPU "${CPU_PCT}%" "$CPU_TAG" LOAD "$LOAD_PER_CORE" "$LOAD_TAG"
-    [[ $SWAP_PCT == N/A ]] && swap_disp='N/A' || swap_disp="${SWAP_PCT}%"
+    [[ $SWAP_PCT  == N/A ]] && swap_disp='N/A'  || swap_disp="${SWAP_PCT}%"
+    # FIX: avoid printing "N/A%" when df failed.
+    [[ $DISK_PCT  == N/A ]] && disk_disp='N/A'  || disk_disp="${DISK_PCT}%"
+    [[ $INODE_PCT == N/A ]] && inode_disp='N/A' || inode_disp="${INODE_PCT}%"
     metric2 RAM "${MEM_PCT}%" "$RAM_TAG" SWAP "$swap_disp" "$SWAP_TAG"
-    metric2 DISK "${DISK_PCT}%" "$DISK_TAG" INODE "${INODE_PCT}%" "$INODE_TAG"
+    metric2 DISK "$disk_disp" "$DISK_TAG" INODE "$inode_disp" "$INODE_TAG"
     printf '    %s%-10s%s %s (1/5/15 min)\n' "$DIM" 'LOAD AVG' "$RESET" "$LOAD_TEXT"
 }
 
@@ -571,17 +577,24 @@ render_network() {
 }
 
 render_processes() {
+    local line
     section 'TOP CPU PROCESSES'
-    if [[ -n $TOP_CPU_TEXT ]]; then while IFS= read -r line; do printf '    %s\n' "$line"; done <<< "$TOP_CPU_TEXT"
-    else printf '    %sNo process data available.%s\n' "$DIM" "$RESET"; fi
+    if [[ -n $TOP_CPU_TEXT ]]; then
+        while IFS= read -r line; do printf '    %s\n' "$line"; done <<< "$TOP_CPU_TEXT"
+    else
+        printf '    %sNo process data available.%s\n' "$DIM" "$RESET"
+    fi
     printf '\n'
     section 'HIGH MEMORY PROCESSES (GROUPED)'
-    if [[ -n $TOP_RAM_TEXT ]]; then while IFS= read -r line; do printf '    %s\n' "$line"; done <<< "$TOP_RAM_TEXT"
-    else printf '    %sNo process groups currently use 5%% or more RAM.%s\n' "$DIM" "$RESET"; fi
+    if [[ -n $TOP_RAM_TEXT ]]; then
+        while IFS= read -r line; do printf '    %s\n' "$line"; done <<< "$TOP_RAM_TEXT"
+    else
+        printf '    %sNo process groups currently use 5%% or more RAM.%s\n' "$DIM" "$RESET"
+    fi
 }
 
 render_system_health() {
-    local sdot kdot smsg kmsg item
+    local sdot kdot smsg kmsg
     section 'SYSTEM HEALTH'
     if (( SERVICES_OK == 0 )); then sdot=$(status_dot -1); smsg='systemd status unavailable'
     elif (( ${#FAILED_SERVICES[@]} )); then sdot=$(status_dot 1); smsg="$(join_by ', ' "${FAILED_SERVICES[@]}") — failed"
@@ -599,7 +612,8 @@ render_alerts() {
     section 'ALERTS'
     if (( ${#ISSUES[@]} == 0 )); then printf '    %s No active alerts.\n' "$(status_dot 0)"; return; fi
     for item in "${ISSUES[@]}"; do
-        ((count++)); (( count > 7 )) && { printf '    ... and %d more alert(s)\n' "$(( ${#ISSUES[@]} - 7 ))"; break; }
+        ((count++))
+        (( count > 7 )) && { printf '    ... and %d more alert(s)\n' "$(( ${#ISSUES[@]} - 7 ))"; break; }
         case $item in CRITICAL:*) dot=$(status_dot 2);; *) dot=$(status_dot 1);; esac
         printf '    %s %s\n' "$dot" "$item"
     done
@@ -607,7 +621,9 @@ render_alerts() {
 
 render_dashboard() {
     RENDER_W=$(term_width)
-    [[ -t 1 ]] && printf '\033[H\033[2J'
+    # FIX: respect --once (CLEAR_SCREEN=0) and use home + clear-to-end instead
+    # of a full \033[2J, which causes visible flicker on every refresh.
+    if [[ -t 1 ]] && (( CLEAR_SCREEN )); then printf '\033[H'; fi
     render_header
     render_system
     render_resources
@@ -616,7 +632,7 @@ render_dashboard() {
     render_system_health
     render_alerts
     printf '\n  %sRefresh: %ss | Press Q to quit%s\n' "$DIM" "$REFRESH_SECS" "$RESET"
-    [[ -t 1 ]] && printf '\033[J'
+    if [[ -t 1 ]] && (( CLEAR_SCREEN )); then printf '\033[J'; fi
 }
 
 # ── 10. MONITOR LOOP ─────────────────────────────────────────────────────────
@@ -643,10 +659,14 @@ run_loop() {
         remaining=$(( REFRESH_SECS - elapsed )); (( remaining < 0 )) && remaining=0
         waited=0; target=$(( remaining * 10 ))
         while (( waited < target && STOP == 0 )); do
-            if [[ -t 0 ]] && IFS= read -r -s -n 1 -t 0.1 key; then [[ ${key,,} == q ]] && STOP=1; fi
+            if [[ -t 0 ]] && IFS= read -r -s -n 1 -t 0.1 key; then
+                [[ ${key,,} == q ]] && STOP=1
+            fi
             ((waited++))
         done
-        if [[ -t 0 ]] && IFS= read -r -s -n 1 -t 0.01 key; then [[ ${key,,} == q ]] && STOP=1; fi
+        if [[ -t 0 ]] && IFS= read -r -s -n 1 -t 0.01 key; then
+            [[ ${key,,} == q ]] && STOP=1
+        fi
     done
     if [[ -t 1 ]]; then printf '\033[?25h\033[?1049l'; trap - EXIT INT TERM; fi
 }
@@ -690,7 +710,7 @@ main() {
 
     if [[ $MODE == loop && ! -t 1 ]]; then
         printf 'Note: output is not a terminal; running one check.\n' >&2
-        MODE=once
+        MODE=once; CLEAR_SCREEN=0
     fi
     if [[ $MODE == once ]]; then run_check; exit "$OVERALL"; fi
     run_loop
