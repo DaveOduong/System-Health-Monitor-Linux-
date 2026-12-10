@@ -23,16 +23,16 @@
 # Optional:    lspci (drivers), systemctl (services), dmesg (kernel errors)
 # =============================================================================
 
-VERSION="2.2"
+VERSION="3.0"
 SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 
 # -----------------------------------------------------------------------------
 # 1. CONFIGURATION (defaults - overridden by thresholds.conf, then by -t)
 # -----------------------------------------------------------------------------
-CPU_WARN=70;   CPU_CRIT=90
-RAM_WARN=75;   RAM_CRIT=90
+CPU_WARN=75;   CPU_CRIT=90
+RAM_WARN=85;   RAM_CRIT=95
 SWAP_WARN=25;  SWAP_CRIT=60
-DISK_WARN=80;  DISK_CRIT=95
+DISK_WARN=85;  DISK_CRIT=95
 LOAD_WARN=1.0; LOAD_CRIT=2.0
 TEMP_WARN=75;  TEMP_CRIT=90
 CPU_HOG=80
@@ -43,16 +43,15 @@ PING_TARGET="8.8.8.8"
 DNS_TEST_HOST="example.com"
 
 SAMPLE_SECS=1                                   # CPU/process sampling window
+REFRESH_SECS=2
 CONFIG_FILE="$SCRIPT_DIR/thresholds.conf"   # optional; ignored if missing
 CONFIG_EXPLICIT=0
 
 # -----------------------------------------------------------------------------
 # 2. GLOBAL STATE
 # -----------------------------------------------------------------------------
-MODE=""                 # once | loop | menu
-INTERVAL=""
-COUNT=""
-CLI_SETTINGS=()         # values from -t KEY=VALUE
+MODE="loop"
+CLI_SETTINGS=()         # optional values from -t KEY=VALUE
 ISSUES=()               # warnings found during the current check
 OVERALL=0               # 0 HEALTHY, 1 WARNING, 2 CRITICAL
 LAST_STATUS=0
@@ -94,17 +93,10 @@ usage() {
     cat <<EOF
 System Health Monitor $VERSION (Linux)
 
-Usage: $(basename "$0") [options]
+Usage: $(basename "$0") [--help] [-c FILE] [-t KEY=VALUE]
 
-  -o, --once            Run one check and exit
-  -i, --interval SEC    Target refresh interval in seconds (minimum 2)
-  -n, --count N         Stop after N refreshes (use with --interval)
-  -c, --config FILE     Optional KEY=VALUE settings file
-  -t, --set KEY=VALUE   Override one setting, e.g. -t CPU_WARN=50 (repeatable)
-  -h, --help            Show this help
-
-With no options in a terminal, an interactive menu is shown.
-Exit codes: 0 HEALTHY, 1 WARNING, 2 CRITICAL, 3 error.
+Starts the live dashboard immediately and refreshes every 2 seconds.
+Press Q to quit.
 EOF
 }
 
@@ -246,48 +238,85 @@ get_disk() {
     INODE_PCT=$(df -Pi / | awk 'NR==2 { gsub("%", "", $5); print $5 }')
 }
 
-get_temperature() {   # hottest thermal zone from sysfs, in whole degrees C
-    TEMP_C="N/A"
-    local f t max=0 found=0
-    for f in /sys/class/thermal/thermal_zone*/temp; do
+get_temperature() {
+    CPU_TEMP="N/A"; GPU_TEMP="N/A"; TEMP_C="N/A"
+    local f label raw val best_cpu=-1 best_gpu=-1
+    for f in /sys/class/hwmon/hwmon*/temp*_input; do
         [[ -r $f ]] || continue
-        read -r t 2>/dev/null < "$f" || continue
-        [[ $t =~ ^[0-9]+$ ]] || continue
-        t=$((t / 1000))
-        (( t > max )) && max=$t
-        found=1
+        raw=$(cat "$f" 2>/dev/null); [[ $raw =~ ^[0-9]+$ ]] || continue
+        val=$((raw / 1000))
+        label_file="${f%_input}_label"
+        label=$(cat "$label_file" 2>/dev/null)
+        name=$(cat "${f%/temp*_input}/name" 2>/dev/null)
+        case "${label,,} ${name,,}" in
+            *gpu*|*amdgpu*|*nvidia*) (( val > best_gpu )) && best_gpu=$val ;;
+            *cpu*|*core*|*package*|*k10temp*|*coretemp*) (( val > best_cpu )) && best_cpu=$val ;;
+        esac
     done
-    (( found )) && TEMP_C=$max
+    (( best_cpu >= 0 )) && CPU_TEMP=$best_cpu
+    (( best_gpu >= 0 )) && GPU_TEMP=$best_gpu
+    if [[ $CPU_TEMP == N/A ]]; then
+        local z t max=-1
+        for z in /sys/class/thermal/thermal_zone*/temp; do
+            [[ -r $z ]] || continue; read -r t < "$z"
+            [[ $t =~ ^[0-9]+$ ]] || continue; t=$((t/1000))
+            (( t > max )) && max=$t
+        done
+        (( max >= 0 )) && CPU_TEMP=$max
+    fi
+    TEMP_C=$CPU_TEMP
 }
 
 get_battery() {
-    BATTERY="N/A"
-    local d cap status
+    BATTERY="N/A"; BATTERY_HEALTH="N/A"
+    local d cap status full design health
     for d in /sys/class/power_supply/BAT*; do
         [[ -r $d/capacity ]] || continue
-        read -r cap < "$d/capacity"
-        status=$(cat "$d/status" 2>/dev/null)
+        read -r cap < "$d/capacity"; status=$(cat "$d/status" 2>/dev/null)
         BATTERY="${cap}% (${status:-unknown})"
+        full=$(cat "$d/energy_full" 2>/dev/null || cat "$d/charge_full" 2>/dev/null)
+        design=$(cat "$d/energy_full_design" 2>/dev/null || cat "$d/charge_full_design" 2>/dev/null)
+        if [[ $full =~ ^[0-9]+$ && $design =~ ^[0-9]+$ ]] && (( design > 0 )); then
+            health=$(awk -v f="$full" -v d="$design" 'BEGIN { printf "%.0f", 100*f/d }')
+            BATTERY_HEALTH="${health}%"
+        fi
         return 0
     done
 }
 
 check_network() {
-    NET_STATUS="N/A"; DNS_STATUS="N/A"
+    NET_STATUS="N/A"; DNS_STATUS="N/A"; LATENCY="N/A"; WIFI_STATUS="N/A"
     if command_exists ping; then
-        if ping -c 1 -W 3 "$PING_TARGET" >/dev/null 2>&1; then NET_STATUS="ONLINE"; else NET_STATUS="OFFLINE"; fi
-    elif command_exists timeout; then   # no ping installed: try a TCP connection instead
-        if timeout 3 bash -c "exec 3<>/dev/tcp/$PING_TARGET/53" 2>/dev/null; then NET_STATUS="ONLINE"; else NET_STATUS="OFFLINE"; fi
+        local result
+        result=$(ping -n -c 1 -W 1 "$PING_TARGET" 2>/dev/null)
+        if [[ $? -eq 0 ]]; then
+            NET_STATUS="ONLINE"
+            LATENCY=$(sed -n 's/.*time=\([0-9.]*\).*/\1 ms/p' <<< "$result" | head -n1)
+            LATENCY=${LATENCY:-"<1 ms"}
+        else NET_STATUS="OFFLINE"; fi
     fi
     if command_exists getent; then
-        if run_with_timeout 5 getent hosts "$DNS_TEST_HOST" >/dev/null 2>&1; then DNS_STATUS="OK"; else DNS_STATUS="FAILED"; fi
+        getent hosts "$DNS_TEST_HOST" >/dev/null 2>&1 && DNS_STATUS="OK" || DNS_STATUS="FAILED"
+    fi
+    if [[ -r /proc/net/wireless ]]; then
+        local iface quality
+        iface=$(awk 'NR>2 {gsub(":", "", $1); print $1; exit}' /proc/net/wireless)
+        if [[ -n $iface ]]; then
+            quality=$(awk -v i="$iface:" '$1==i {gsub(/\./, "", $3); print $3; exit}' /proc/net/wireless)
+            WIFI_STATUS="Connected ($iface${quality:+, signal $quality})"
+        else WIFI_STATUS="No Wi-Fi connection"; fi
     fi
 }
 
 collect_top_ram() {
-    TOP_RAM_TEXT=$(ps -eo pmem=,rss=,comm= --sort=-pmem 2>/dev/null | head -n 5 | awk '{
-        n=$3; for (i=4; i<=NF; i++) n=n " " $i
-        printf "%s%s %s%% (%d MB)", (NR > 1 ? " | " : ""), n, $1, $2/1024 }')
+    # Group by command name and retain groups using at least 5% of physical RAM.
+    TOP_RAM_TEXT=$(ps -eo pmem=,rss=,comm= 2>/dev/null | awk '
+        { pct[$3]+=$1; rss[$3]+=$2 }
+        END { for (n in pct) if (pct[n] >= 5) printf "%.1f|%s|%.0f\n", pct[n], n, rss[n]/1024 }
+    ' | sort -t'|' -k1,1nr | head -n 5 | awk -F'|' '
+        { printf "  %-20s %5.1f%% RAM (%s MB)\n", $2, $1, $3 }
+    ')
+    [[ -n $TOP_RAM_TEXT ]] || TOP_RAM_TEXT="  No process groups currently use 5% or more RAM."
 }
 
 collect_top_cpu() {
@@ -414,9 +443,6 @@ collect_all() {
     collect_top_ram
     collect_top_cpu
     find_abnormal_processes
-    collect_drivers
-    collect_kernel_errors
-    collect_failed_services
 }
 
 # -----------------------------------------------------------------------------
@@ -466,211 +492,125 @@ run_evaluation() {
     fi
 
     for item in "${ABNORMAL[@]}";        do add_issue 1 "$item"; done
-    for item in "${DRIVER_MISSING[@]}";  do add_issue 1 "device without a driver - $item"; done
-    for item in "${FAILED_SERVICES[@]}"; do add_issue 1 "failed service: $item"; done
-
-    if is_number "$KERNEL_ERRORS" && (( KERNEL_ERRORS > 0 )); then
-        add_issue 1 "$KERNEL_ERRORS kernel error(s) found in the readable kernel log"
-    fi
 }
 
 # -----------------------------------------------------------------------------
-# 7. REPORTING AND LOGGING
+# 7. LIVE DASHBOARD (PowerShell-style layout)
 # -----------------------------------------------------------------------------
-row() { printf '  %-11s: %s' "$1" "$2"; [[ -n ${3:-} ]] && printf '  %s' "$3"; printf '\n'; }
+bar="============================================================"
+line() { printf '%-22s %s\n' "$1" "$2"; }
 
-display_report() {
-    local bar="==================================================" item
-    local status_text status_color
+render_dashboard() {
+    local status status_color item disk_line wifi_line temp_line alert_text
     case $OVERALL in
-        0) status_text="HEALTHY";  status_color=$GREEN ;;
-        1) status_text="WARNING";  status_color=$YELLOW ;;
-        *) status_text="CRITICAL"; status_color=$RED ;;
+        0) status="HEALTHY"; status_color=$GREEN ;;
+        1) status="WARNING"; status_color=$YELLOW ;;
+        *) status="CRITICAL"; status_color=$RED ;;
     esac
-
-    echo
-    echo "$bar"
-    echo "  ${BOLD}SYSTEM HEALTH REPORT${RESET}"
-    echo "$bar"
-    row "Host"      "$HOST_NAME"
-    row "System"    "$OS_NAME, kernel $KERNEL"
-    row "Date/Time" "$NOW"
-    row "Uptime"    "$UPTIME_TEXT"
-    echo
-    row "CPU Usage" "${CPU_PCT}%" "$CPU_TAG"
-    row "Load Avg"  "$LOAD_TEXT ($CORES cores, ${LOAD_PER_CORE}/core)" "$LOAD_TAG"
-    row "RAM"       "$MEM_USED / $MEM_TOTAL MB used (${MEM_PCT}%), $MEM_AVAIL MB available" "$RAM_TAG"
-    if is_number "$SWAP_PCT"; then
-        row "Swap" "$SWAP_USED / $SWAP_TOTAL MB (${SWAP_PCT}%)" "$SWAP_TAG"
+    printf '\033[H'
+    printf '%s\n' "$bar"
+    printf '  %sSYSTEM HEALTH MONITOR %s%s\n' "$BOLD" "$VERSION" "$RESET"
+    printf '%s\n' "$bar"
+    line "SYSTEM" "$HOST_NAME | $OS_NAME | Kernel $KERNEL"
+    line "UPTIME" "$UPTIME_TEXT"
+    line "LAST UPDATED" "$NOW"
+    line "OVERALL HEALTH" "${status_color}${status}${RESET}"
+    printf '\n%s\n' "------------------------- VITALS --------------------------"
+    line "CPU" "${CPU_PCT}%  $CPU_TAG"
+    line "RAM" "${MEM_PCT}%  ($MEM_USED / $MEM_TOTAL MB)  $RAM_TAG"
+    line "PAGE FILE / SWAP" "${SWAP_PCT}% (${SWAP_USED:-0} / ${SWAP_TOTAL:-0} MB)"
+    line "BATTERY" "$BATTERY | Health: $BATTERY_HEALTH"
+    line "CPU TEMPERATURE" "${CPU_TEMP}°C"
+    line "GPU TEMPERATURE" "${GPU_TEMP}°C"
+    printf '\n%s\n' "-------------------- STORAGE & NETWORK --------------------"
+    line "SYSTEM DRIVE (/)" "$DISK_USED / $DISK_SIZE (${DISK_PCT}%) | Free: $DISK_AVAIL"
+    line "WI-FI" "$WIFI_STATUS"
+    line "INTERNET" "$NET_STATUS | Latency: $LATENCY"
+    line "DNS" "$DNS_STATUS"
+    printf '\n%s\n' "-------------------- HIGH MEMORY PROCESSES ----------------"
+    printf '%s\n' "$TOP_RAM_TEXT"
+    printf '\n%s\n' "------------------------- ALERTS --------------------------"
+    if (( ${#ABNORMAL[@]} == 0 && ${#ISSUES[@]} == 0 )); then
+        printf '  No active alerts.\n'
     else
-        row "Swap" "no swap configured"
+        for item in "${ISSUES[@]}"; do printf '  %s! %s%s\n' "$YELLOW" "$item" "$RESET"; done
     fi
-    row "Disk (/)"  "$DISK_USED / $DISK_SIZE used (${DISK_PCT}%), $DISK_AVAIL available" "$DISK_TAG"
-    if is_number "$INODE_PCT"; then row "Inodes (/)" "${INODE_PCT}% used" "$INODE_TAG"; fi
-    if is_number "$TEMP_C"; then row "System temp" "${TEMP_C}°C" "$TEMP_TAG"; else row "System temp" "N/A (no sensor found)"; fi
-    row "Battery"   "$BATTERY"
-    row "Internet"  "$NET_STATUS (ping $PING_TARGET)" "$NET_TAG"
-    row "DNS"       "$DNS_STATUS ($DNS_TEST_HOST)"
-    echo
-    row "Top RAM"   "${TOP_RAM_TEXT:-N/A}"
-    row "Top CPU"   "${TOP_CPU_TEXT:-N/A}"
-    row "Processes" "$PROC_COUNT total"
-    if (( ${#ABNORMAL[@]} == 0 )); then
-        row "Abnormal" "none"
-    else
-        row "Abnormal" "${#ABNORMAL[@]} found (see warnings below)"
-    fi
-    echo
-    local total=$(( ${#DRIVER_OK[@]} + ${#DRIVER_MISSING[@]} ))
-    row "Drivers" "$total key device(s), ${#DRIVER_MISSING[@]} without driver${DRIVER_NOTE:+ - $DRIVER_NOTE}"
-    (( ${#DRIVER_OK[@]} > 0 )) && printf '  %-11s  %s\n' "" "$(join_by ' | ' "${DRIVER_OK[@]}")"
-    if is_number "$KERNEL_ERRORS"; then
-        row "Kernel log" "$KERNEL_ERRORS error(s)${KERNEL_ERR_LAST:+, last: $KERNEL_ERR_LAST}"
-    else
-        row "Kernel log" "N/A (needs permission to read dmesg, try sudo)"
-    fi
-    if (( SERVICES_OK == 0 )); then
-        row "Services" "N/A (systemctl unavailable)"
-    elif (( ${#FAILED_SERVICES[@]} == 0 )); then
-        row "Services" "no failed services"
-    else
-        row "Services" "failed: $(join_by ', ' "${FAILED_SERVICES[@]}")"
-    fi
-    echo
-    if (( ${#ISSUES[@]} == 0 )); then
-        row "Warnings" "none"
-    else
-        echo "  Warnings   :"
-        for item in "${ISSUES[@]}"; do
-            if [[ $item == CRITICAL* ]]; then echo "    ${RED}! $item${RESET}"; else echo "    ${YELLOW}! $item${RESET}"; fi
-        done
-    fi
-    echo "  OVERALL    : ${BOLD}${status_color}${status_text}${RESET}"
-    echo "$bar"
+    printf '\n%s\n' "$bar"
+    printf '  Refresh: every %ss | Press Q to quit\n' "$REFRESH_SECS"
+    printf '%s\n\033[J' "$bar"
 }
 
 # -----------------------------------------------------------------------------
-# 8. RUNNING: single check, repeat loop, menu
+# 8. CONTINUOUS MONITORING - starts immediately; Q exits
 # -----------------------------------------------------------------------------
 run_check() {
     ISSUES=(); OVERALL=0
     collect_all
     run_evaluation
-    display_report
+    render_dashboard
     LAST_STATUS=$OVERALL
 }
 
-run_loop() {   # run_loop INTERVAL [MAX_CHECKS]
-    local interval=$1 max=${2:-0} n=0 started elapsed remaining
+run_loop() {
+    local started elapsed remaining key
     STOP=0
-    trap 'STOP=1' INT
-    echo "Live dashboard: target refresh interval ${interval}s - press Ctrl+C to stop."
+    if [[ -t 1 ]]; then
+        printf '\033[?1049h\033[?25l\033[2J\033[H'
+        trap 'STOP=1' INT TERM
+        trap 'printf "\033[?25h\033[?1049l"' EXIT
+    fi
     while (( STOP == 0 )); do
         started=$SECONDS
-        [[ -t 1 ]] && clear
         run_check
-        n=$((n + 1))
-        (( max > 0 && n >= max )) && break
         elapsed=$((SECONDS - started))
-        remaining=$((interval - elapsed))
-        (( remaining > 0 )) && sleep "$remaining" &
-        SLEEP_PID=$!
-        wait "$SLEEP_PID" 2>/dev/null || true
+        remaining=$((REFRESH_SECS - elapsed))
+        (( remaining < 0 )) && remaining=0
+        # Poll every 0.1 seconds so Q exits without needing Enter.
+        waited=0
+        target=$((remaining * 10))
+        while (( waited < target && STOP == 0 )); do
+            if [[ -t 0 ]] && read -r -s -n 1 -t 0.1 key; then
+                [[ ${key,,} == q ]] && STOP=1
+            fi
+            ((waited++))
+        done
+        if [[ -t 0 ]] && read -r -s -n 1 -t 0.01 key; then
+            [[ ${key,,} == q ]] && STOP=1
+        fi
     done
-    trap - INT
-    echo "Monitoring stopped after $n check(s)."
-}
-
-show_menu() {
-    local choice iv
-    while true; do
-        echo
-        echo "${BOLD}System Health Monitor $VERSION${RESET}"
-        echo "  1) Check system once"
-        echo "  2) Open live dashboard"
-        echo "  3) Quit"
-        read -r -p "Choose [1-3]: " choice || break
-        case $choice in
-            1) run_check ;;
-            2) read -r -p "Refresh interval in seconds [2]: " iv
-               iv=${iv:-2}
-               if [[ $iv =~ ^[0-9]+$ ]] && (( iv >= 2 )); then run_loop "$iv" 0
-               else echo "Please enter a whole number of 2 or more." ; fi ;;
-            3|q|Q) break ;;
-            *) echo "Invalid choice - enter 1, 2, or 3." ;;
-        esac
-    done
+    if [[ -t 1 ]]; then printf '\033[?25h\033[?1049l'; trap - EXIT INT TERM; fi
 }
 
 # -----------------------------------------------------------------------------
-# 9. COMMAND LINE
+# 9. STARTUP
 # -----------------------------------------------------------------------------
-need_value() { [[ $2 -ge 2 ]] || { log_error "option $1 needs a value"; usage >&2; exit 3; }; }
-
-parse_args() {
-    while (( $# )); do
-        case $1 in
-            -o|--once)     MODE="once" ;;
-            -i|--interval) need_value "$1" $#; INTERVAL=$2; shift ;;
-            -n|--count)    need_value "$1" $#; COUNT=$2; shift ;;
-            -c|--config)   need_value "$1" $#; CONFIG_FILE=$2; CONFIG_EXPLICIT=1; shift ;;
-            -t|--set)      need_value "$1" $#; CLI_SETTINGS+=("$2"); shift ;;
-            -h|--help)     usage; exit 0 ;;
-            *) log_error "unknown option: $1"; usage >&2; exit 3 ;;
-        esac
-        shift
-    done
-
-    if [[ -n $INTERVAL && $MODE == "once" ]]; then
-        log_error "--once cannot be combined with --interval"
-        exit 3
-    fi
-    if [[ -n $COUNT && $MODE == "once" ]]; then
-        log_error "--once cannot be combined with --count"
-        exit 3
-    fi
-    if [[ -n $INTERVAL ]]; then
-        if ! [[ $INTERVAL =~ ^[0-9]+$ ]] || (( INTERVAL < 2 )); then
-            log_error "--interval must be a whole number of 2 or more"; exit 3
-        fi
-        MODE="loop"
-    fi
-    if [[ -n $COUNT ]]; then
-        if ! [[ $COUNT =~ ^[0-9]+$ ]] || (( COUNT < 1 )); then
-            log_error "--count must be a whole number of 1 or more"; exit 3
-        fi
-        [[ -n $INTERVAL ]] || { log_error "--count needs --interval"; exit 3; }
-    fi
-    if [[ -z $MODE ]]; then
-        if [[ -t 0 && -t 1 ]]; then MODE="menu"; else MODE="once"; fi
-    fi
-}
-
 main() {
     if (( BASH_VERSINFO[0] < 4 )); then log_error "Bash 4.0 or newer is required"; exit 3; fi
-    if [[ $(uname -s) != "Linux" ]]; then
-        log_error "This script supports Linux only"; exit 3
-    fi
+    [[ $(uname -s) == Linux ]] || { log_error "This script supports Linux only"; exit 3; }
     setup_colors
-    parse_args "$@"
-    local cmd
-    for cmd in awk ps free df date hostname uname; do
+    local cmd arg
+    for cmd in awk ps free df date hostname uname sed; do
         command_exists "$cmd" || { log_error "required command not found: $cmd"; exit 3; }
     done
+    # Optional configuration; no menu, no one-shot mode, no numbered choices.
+    for ((i=1; i<=$#; i++)); do
+        arg=${!i}
+        case $arg in
+            --help|-h) usage; exit 0 ;;
+            -c|--config) j=$((i+1)); CONFIG_FILE=${!j}; (( i++ )) ;;
+            -t|--set) j=$((i+1)); CLI_SETTINGS+=("${!j}"); (( i++ )) ;;
+            *) log_error "unknown option: $arg"; usage >&2; exit 3 ;;
+        esac
+    done
     load_config "$CONFIG_FILE"
-    local s
-    for s in "${CLI_SETTINGS[@]}"; do
-        [[ $s == *=* ]] || { log_error "-t expects KEY=VALUE (got '$s')"; exit 3; }
-        apply_setting "${s%%=*}" "${s#*=}" || exit 3
+    local setting
+    for setting in "${CLI_SETTINGS[@]}"; do
+        [[ $setting == *=* ]] || { log_error "-t expects KEY=VALUE"; exit 3; }
+        apply_setting "${setting%%=*}" "${setting#*=}" || exit 3
     done
     validate_thresholds
     init_system
-
-    case $MODE in
-        once) run_check;                       exit "$LAST_STATUS" ;;
-        loop) run_loop "$INTERVAL" "${COUNT:-0}"; exit "$LAST_STATUS" ;;
-        menu) show_menu;                       exit 0 ;;
-    esac
+    run_loop
 }
 
 main "$@"
