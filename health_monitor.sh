@@ -240,71 +240,140 @@ get_disk() {
 
 get_temperature() {
     CPU_TEMP="N/A"; GPU_TEMP="N/A"; TEMP_C="N/A"
-    local f label raw val best_cpu=-1 best_gpu=-1
+    local f label raw val best_cpu=-1 best_gpu=-1 sensor_name zone_type
+
+    # Prefer hwmon sensors; use both the sensor label and chip name.
     for f in /sys/class/hwmon/hwmon*/temp*_input; do
         [[ -r $f ]] || continue
-        raw=$(cat "$f" 2>/dev/null); [[ $raw =~ ^[0-9]+$ ]] || continue
-        val=$((raw / 1000))
+        raw=$(<"$f")
+        [[ $raw =~ ^[0-9]+$ ]] || continue
+        val=$(awk -v n="$raw" 'BEGIN { printf "%.1f", n/1000 }')
         label_file="${f%_input}_label"
         label=$(cat "$label_file" 2>/dev/null)
-        name=$(cat "${f%/temp*_input}/name" 2>/dev/null)
-        case "${label,,} ${name,,}" in
-            *gpu*|*amdgpu*|*nvidia*) (( val > best_gpu )) && best_gpu=$val ;;
-            *cpu*|*core*|*package*|*k10temp*|*coretemp*) (( val > best_cpu )) && best_cpu=$val ;;
+        sensor_name=$(cat "${f%/temp*_input}/name" 2>/dev/null)
+        case "${label,,} ${sensor_name,,}" in
+            *gpu*|*amdgpu*|*nvidia*|*nouveau*)
+                awk -v n="$val" -v old="$best_gpu" 'BEGIN { exit !(n>old) }' && best_gpu=$val ;;
+            *cpu*|*core*|*package*|*k10temp*|*coretemp*|*zenpower*|*cpu_thermal*)
+                awk -v n="$val" -v old="$best_cpu" 'BEGIN { exit !(n>old) }' && best_cpu=$val ;;
         esac
     done
-    (( best_cpu >= 0 )) && CPU_TEMP=$best_cpu
-    (( best_gpu >= 0 )) && GPU_TEMP=$best_gpu
+
+    # sensors(1) can expose useful labels on systems where hwmon names are generic.
+    if command_exists sensors; then
+        while IFS='|' read -r sensor_label sensor_value; do
+            [[ $sensor_value =~ ^[+-]?[0-9]+([.][0-9]+)?$ ]] || continue
+            val=${sensor_value#+}; val=${val#-}
+            case "${sensor_label,,}" in
+                *gpu*|*edge*|*junction*)
+                    if [[ ${sensor_label,,} == *gpu* || ${sensor_label,,} == *edge* || ${sensor_label,,} == *junction* ]]; then
+                        awk -v n="$val" -v old="$best_gpu" 'BEGIN { exit !(n>old) }' && best_gpu=$val
+                    fi ;;
+                *cpu*|*package*|*tctl*|*tdie*|*core*)
+                    awk -v n="$val" -v old="$best_cpu" 'BEGIN { exit !(n>old) }' && best_cpu=$val ;;
+            esac
+        done < <(sensors 2>/dev/null | awk '/^[^[:space:]].*:/ { label=$0; sub(/:.*/, "", label) } /\+[0-9]+([.][0-9]+)?°C/ { v=$0; sub(/^.*\+/, "+", v); sub(/°C.*/, "", v); print label "|" v }')
+    fi
+
+    [[ $best_cpu != -1 ]] && CPU_TEMP=$best_cpu
+    [[ $best_gpu != -1 ]] && GPU_TEMP=$best_gpu
+
+    # Thermal zones are a fallback only when their type identifies a CPU sensor.
     if [[ $CPU_TEMP == N/A ]]; then
         local z t max=-1
         for z in /sys/class/thermal/thermal_zone*/temp; do
-            [[ -r $z ]] || continue; read -r t < "$z"
-            [[ $t =~ ^[0-9]+$ ]] || continue; t=$((t/1000))
-            (( t > max )) && max=$t
+            [[ -r $z ]] || continue
+            zone_type=$(cat "${z%/temp}/type" 2>/dev/null)
+            [[ ${zone_type,,} == *cpu* || ${zone_type,,} == *x86_pkg* || ${zone_type,,} == *soc* ]] || continue
+            read -r t < "$z"
+            [[ $t =~ ^[0-9]+$ ]] || continue
+            t=$(awk -v n="$t" 'BEGIN { printf "%.1f", n/1000 }')
+            awk -v n="$t" -v old="$max" 'BEGIN { exit !(n>old) }' && max=$t
         done
-        (( max >= 0 )) && CPU_TEMP=$max
+        [[ $max != -1 ]] && CPU_TEMP=$max
     fi
     TEMP_C=$CPU_TEMP
 }
 
 get_battery() {
-    BATTERY="N/A"; BATTERY_HEALTH="N/A"
+    BATTERY="No battery detected"; BATTERY_HEALTH="Unavailable"
     local d cap status full design health
-    for d in /sys/class/power_supply/BAT*; do
-        [[ -r $d/capacity ]] || continue
-        read -r cap < "$d/capacity"; status=$(cat "$d/status" 2>/dev/null)
-        BATTERY="${cap}% (${status:-unknown})"
-        full=$(cat "$d/energy_full" 2>/dev/null || cat "$d/charge_full" 2>/dev/null)
-        design=$(cat "$d/energy_full_design" 2>/dev/null || cat "$d/charge_full_design" 2>/dev/null)
+    for d in /sys/class/power_supply/*; do
+        [[ -d $d ]] || continue
+        [[ $(cat "$d/type" 2>/dev/null) == "Battery" ]] || continue
+        cap=$(cat "$d/capacity" 2>/dev/null)
+        [[ $cap =~ ^[0-9]+$ ]] || cap="N/A"
+        status=$(cat "$d/status" 2>/dev/null)
+        BATTERY="${cap}% (${status:-status unavailable})"
+
+        # Use matching units only: energy with energy, or charge with charge.
+        full=$(cat "$d/energy_full" 2>/dev/null)
+        design=$(cat "$d/energy_full_design" 2>/dev/null)
+        if [[ ! $full =~ ^[0-9]+$ || ! $design =~ ^[0-9]+$ ]]; then
+            full=$(cat "$d/charge_full" 2>/dev/null)
+            design=$(cat "$d/charge_full_design" 2>/dev/null)
+        fi
         if [[ $full =~ ^[0-9]+$ && $design =~ ^[0-9]+$ ]] && (( design > 0 )); then
             health=$(awk -v f="$full" -v d="$design" 'BEGIN { printf "%.0f", 100*f/d }')
-            BATTERY_HEALTH="${health}%"
+            BATTERY_HEALTH="${health}% of design capacity"
         fi
         return 0
     done
 }
 
 check_network() {
-    NET_STATUS="N/A"; DNS_STATUS="N/A"; LATENCY="N/A"; WIFI_STATUS="N/A"
+    NET_STATUS="N/A"; DNS_STATUS="N/A"; LATENCY="N/A"
+    WIFI_STATUS="No Wi-Fi adapter detected"
+    local result iface quality connection wifi_found=0 f
+
     if command_exists ping; then
-        local result
         result=$(ping -n -c 1 -W 1 "$PING_TARGET" 2>/dev/null)
         if [[ $? -eq 0 ]]; then
             NET_STATUS="ONLINE"
             LATENCY=$(sed -n 's/.*time=\([0-9.]*\).*/\1 ms/p' <<< "$result" | head -n1)
             LATENCY=${LATENCY:-"<1 ms"}
-        else NET_STATUS="OFFLINE"; fi
+        else
+            NET_STATUS="OFFLINE"
+        fi
     fi
     if command_exists getent; then
         getent hosts "$DNS_TEST_HOST" >/dev/null 2>&1 && DNS_STATUS="OK" || DNS_STATUS="FAILED"
     fi
-    if [[ -r /proc/net/wireless ]]; then
-        local iface quality
-        iface=$(awk 'NR>2 {gsub(":", "", $1); print $1; exit}' /proc/net/wireless)
-        if [[ -n $iface ]]; then
-            quality=$(awk -v i="$iface:" '$1==i {gsub(/\./, "", $3); print $3; exit}' /proc/net/wireless)
-            WIFI_STATUS="Connected ($iface${quality:+, signal $quality})"
-        else WIFI_STATUS="No Wi-Fi connection"; fi
+
+    # NetworkManager provides the connection name and device state when available.
+    if command_exists nmcli; then
+        while IFS=: read -r iface type state connection; do
+            [[ $type == wifi ]] || continue
+            wifi_found=1
+            if [[ $state == connected ]]; then
+                WIFI_STATUS="Connected: ${connection:-$iface} ($iface)"
+            else
+                WIFI_STATUS="Wi-Fi adapter: $iface ($state)"
+            fi
+            break
+        done < <(nmcli -t -f DEVICE,TYPE,STATE,CONNECTION device status 2>/dev/null)
+    fi
+
+    # Fall back to kernel wireless interfaces; this works without NetworkManager.
+    if (( ! wifi_found )); then
+        for f in /sys/class/net/*; do
+            [[ -d $f/wireless || -e $f/phy80211 ]] || continue
+            iface=${f##*/}; wifi_found=1
+            connection=""
+            if command_exists iw; then
+                result=$(iw dev "$iface" link 2>/dev/null)
+                if grep -q '^Connected to ' <<< "$result"; then
+                    connection=$(awk -F': ' '/^SSID:/ {print $2; exit}' <<< "$result")
+                    quality=$(awk '/signal:/ {print $2 " dBm"; exit}' <<< "$result")
+                    WIFI_STATUS="Connected: ${connection:-$iface} ($iface${quality:+, $quality})"
+                else
+                    WIFI_STATUS="Wi-Fi adapter: $iface (not connected)"
+                fi
+            else
+                WIFI_STATUS="Wi-Fi adapter detected: $iface (install/use iw or NetworkManager for connection details)"
+            fi
+            break
+        done
     fi
 }
 
@@ -520,8 +589,8 @@ render_dashboard() {
     line "RAM" "${MEM_PCT}%  ($MEM_USED / $MEM_TOTAL MB)  $RAM_TAG"
     line "PAGE FILE / SWAP" "${SWAP_PCT}% (${SWAP_USED:-0} / ${SWAP_TOTAL:-0} MB)"
     line "BATTERY" "$BATTERY | Health: $BATTERY_HEALTH"
-    line "CPU TEMPERATURE" "${CPU_TEMP}°C"
-    line "GPU TEMPERATURE" "${GPU_TEMP}°C"
+    line "CPU TEMPERATURE" "$([[ $CPU_TEMP == N/A ]] && echo Unavailable || echo "${CPU_TEMP}°C")"
+    line "GPU TEMPERATURE" "$([[ $GPU_TEMP == N/A ]] && echo Unavailable || echo "${GPU_TEMP}°C")"
     printf '\n%s\n' "-------------------- STORAGE & NETWORK --------------------"
     line "SYSTEM DRIVE (/)" "$DISK_USED / $DISK_SIZE (${DISK_PCT}%) | Free: $DISK_AVAIL"
     line "WI-FI" "$WIFI_STATUS"
